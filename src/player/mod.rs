@@ -1,0 +1,165 @@
+//! Player module (M2-M5).
+//! Spieler-Session, Auth-Status, Spielmodus, Position.
+
+use crate::error::Result;
+use std::collections::HashMap;
+use uuid::Uuid;
+
+/// Spielmodi (Minecraft-Standard).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum GameMode {
+    #[default]
+    Survival = 0,
+    Creative = 1,
+    Adventure = 2,
+    Spectator = 3,
+}
+
+/// Spieler-Position.
+#[derive(Debug, Clone, Copy)]
+pub struct Position {
+    pub x: f64,
+    pub y: f64,
+    pub z: f64,
+    pub yaw: f32,
+    pub pitch: f32,
+    pub on_ground: bool,
+}
+
+impl Default for Position {
+    fn default() -> Self {
+        Position {
+            x: 0.0,
+            y: 64.0,
+            z: 0.0,
+            yaw: 0.0,
+            pitch: 0.0,
+            on_ground: true,
+        }
+    }
+}
+
+/// Spieler-Session.
+#[derive(Debug, Clone)]
+pub struct Player {
+    pub uuid: Uuid,
+    pub username: String,
+    pub entity_id: i32,
+    pub gamemode: GameMode,
+    pub position: Position,
+    pub authenticated: bool,
+    pub encrypted: bool,
+}
+
+impl Player {
+    pub fn new(username: String, entity_id: i32) -> Self {
+        Self {
+            uuid: Uuid::new_v4(),
+            username,
+            entity_id,
+            gamemode: GameMode::default(),
+            position: Position::default(),
+            authenticated: false,
+            encrypted: false,
+        }
+    }
+
+    pub fn set_authenticated(&mut self) {
+        self.authenticated = true;
+    }
+
+    pub fn set_encrypted(&mut self) {
+        self.encrypted = true;
+    }
+}
+
+/// Verwaltet alle Spieler-Sessions.
+#[derive(Debug, Default)]
+pub struct PlayerManager {
+    players: HashMap<Uuid, Player>,
+    next_entity_id: i32,
+}
+
+impl PlayerManager {
+    pub fn new() -> Self {
+        Self {
+            players: HashMap::new(),
+            next_entity_id: 1,
+        }
+    }
+
+    pub fn add_player(&mut self, username: String) -> Result<Player> {
+        let entity_id = self.next_entity_id;
+        self.next_entity_id += 1;
+        let player = Player::new(username.clone(), entity_id);
+        let uuid = player.uuid;
+        self.players.insert(uuid, player.clone());
+        Ok(player)
+    }
+
+    pub fn get_player(&self, uuid: &Uuid) -> Option<&Player> {
+        self.players.get(uuid)
+    }
+
+    pub fn get_player_mut(&mut self, uuid: &Uuid) -> Option<&mut Player> {
+        self.players.get_mut(uuid)
+    }
+
+    pub fn remove_player(&mut self, uuid: &Uuid) -> Option<Player> {
+        self.players.remove(uuid)
+    }
+
+    pub fn player_count(&self) -> usize {
+        self.players.len()
+    }
+
+    pub fn iter(&self) -> std::collections::hash_map::Iter<'_, Uuid, Player> {
+        self.players.iter()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_add_player() {
+        let mut manager = PlayerManager::new();
+        let player = manager.add_player("TestPlayer".to_string()).unwrap();
+        assert_eq!(player.username, "TestPlayer");
+        assert_eq!(player.entity_id, 1);
+        assert!(!player.authenticated);
+        assert!(!player.encrypted);
+
+        let player2 = manager.add_player("Player2".to_string()).unwrap();
+        assert_eq!(player2.entity_id, 2);
+        assert_eq!(manager.player_count(), 2);
+    }
+
+    #[test]
+    fn test_authenticate() {
+        let mut manager = PlayerManager::new();
+        let player = manager.add_player("Test".to_string()).unwrap();
+        let uuid = player.uuid;
+
+        let p = manager.get_player_mut(&uuid).unwrap();
+        p.set_authenticated();
+        p.set_encrypted();
+
+        let p = manager.get_player(&uuid).unwrap();
+        assert!(p.authenticated);
+        assert!(p.encrypted);
+    }
+
+    #[test]
+    fn test_remove_player() {
+        let mut manager = PlayerManager::new();
+        let player = manager.add_player("Test".to_string()).unwrap();
+        let uuid = player.uuid;
+
+        let removed = manager.remove_player(&uuid);
+        assert!(removed.is_some());
+        assert_eq!(manager.player_count(), 0);
+        assert!(manager.get_player(&uuid).is_none());
+    }
+}

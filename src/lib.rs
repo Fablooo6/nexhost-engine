@@ -1,0 +1,126 @@
+//! NexHost Engine - Minecraft Java Server Implementation in Rust.
+//!
+//! A standalone Minecraft Java Edition server.
+//! Phase A targets protocol version 763 (Minecraft 1.20.1).
+
+pub mod authentication;
+pub mod block;
+pub mod chunk;
+pub mod error;
+pub mod network;
+pub mod player;
+pub mod protocol;
+pub mod storage;
+pub mod world;
+
+use crate::authentication::Authenticator;
+use crate::player::PlayerManager;
+use crate::storage::StorageManager;
+use crate::world::WorldManager;
+use tracing::info;
+
+/// Engine configuration.
+#[derive(Debug, Clone)]
+pub struct EngineConfig {
+    pub listen_address: std::net::SocketAddr,
+    pub protocol_version: i32,
+    pub motd: String,
+    pub max_players: i32,
+    pub view_distance: i32,
+    pub compression_threshold: i32,
+    pub world_path: std::path::PathBuf,
+}
+
+impl Default for EngineConfig {
+    fn default() -> Self {
+        Self {
+            listen_address: "0.0.0.0:25565".parse().expect("valid default address"),
+            protocol_version: 763,
+            motd: "NexHost Engine".to_string(),
+            max_players: 20,
+            view_distance: 6,
+            compression_threshold: 256,
+            world_path: std::path::PathBuf::from("./world"),
+        }
+    }
+}
+
+/// Engine status information.
+#[derive(Debug, Clone)]
+pub struct EngineStatus {
+    pub running: bool,
+    pub protocol_version: i32,
+    pub online_players: usize,
+    pub max_players: i32,
+    pub motd: String,
+}
+
+/// Main engine manager.
+pub struct EngineManager {
+    config: EngineConfig,
+    status: parking_lot::Mutex<EngineStatus>,
+    authenticator: std::sync::Mutex<Option<Authenticator>>,
+    player_manager: std::sync::Mutex<PlayerManager>,
+    world_manager: parking_lot::Mutex<WorldManager>,
+    storage: parking_lot::Mutex<StorageManager>,
+}
+
+impl EngineManager {
+    pub fn new(config: EngineConfig) -> Self {
+        info!("Initializing NexHost Engine (protocol {})", config.protocol_version);
+        let world_manager = WorldManager::new(config.view_distance);
+        let storage = StorageManager::new(&config.world_path);
+        Self {
+            status: parking_lot::Mutex::new(EngineStatus {
+                running: false,
+                protocol_version: config.protocol_version,
+                online_players: 0,
+                max_players: config.max_players,
+                motd: config.motd.clone(),
+            }),
+            config,
+            authenticator: std::sync::Mutex::new(None),
+            player_manager: std::sync::Mutex::new(PlayerManager::new()),
+            world_manager: parking_lot::Mutex::new(world_manager),
+            storage: parking_lot::Mutex::new(storage),
+        }
+    }
+
+    pub fn config(&self) -> &EngineConfig {
+        &self.config
+    }
+
+    pub fn status(&self) -> EngineStatus {
+        self.status.lock().clone()
+    }
+
+    pub fn set_running(&self, running: bool) {
+        self.status.lock().running = running;
+    }
+
+    pub fn authenticator(&self) -> std::sync::MutexGuard<'_, Option<Authenticator>> {
+        self.authenticator.lock().unwrap()
+    }
+
+    pub fn set_authenticator(&self, auth: Authenticator) {
+        *self.authenticator.lock().unwrap() = Some(auth);
+    }
+
+    pub fn player_manager(&self) -> std::sync::MutexGuard<'_, PlayerManager> {
+        self.player_manager.lock().unwrap()
+    }
+
+    pub fn world_manager(&self) -> parking_lot::MutexGuard<'_, WorldManager> {
+        self.world_manager.lock()
+    }
+
+    pub fn storage(&self) -> parking_lot::MutexGuard<'_, StorageManager> {
+        self.storage.lock()
+    }
+}
+
+impl Default for EngineManager {
+    fn default() -> Self {
+        Self::new(EngineConfig::default())
+    }
+}
