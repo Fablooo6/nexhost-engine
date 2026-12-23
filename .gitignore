@@ -18,3 +18,7 @@ Thumbs.db
 
 # Server
 server.log
+
+# Kilo internal
+.kilo/plans/
+.kilo/sessions/
