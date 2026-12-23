@@ -1,7 +1,7 @@
 //! Network layer: Tokio TCP server for Minecraft client connections (M2).
 
 use crate::authentication::{AesEncryption, Authenticator, COMPRESSION_THRESHOLD, VerifyToken};
-use crate::chunk::{Chunk, ChunkCoord};
+use crate::chunk::ChunkCoord;
 use crate::error::{ConnectionState, EngineError, Result};
 use crate::protocol::codec;
 use crate::protocol::versions::v1_20_1::packets::{
@@ -34,6 +34,7 @@ struct ConnectionCtx {
     pending_teleport_id: Option<i32>,
     entity_id: Option<i32>,
     current_chunk: Option<ChunkCoord>,
+    sent_chunks: std::collections::HashSet<(i32, i32)>,
 }
 
 impl ConnectionCtx {
@@ -51,6 +52,7 @@ impl ConnectionCtx {
             pending_teleport_id: None,
             entity_id: None,
             current_chunk: None,
+            sent_chunks: Default::default(),
         }
     }
 }
@@ -105,7 +107,29 @@ async fn handle_connection(
     let mut pending = BytesMut::new();
     let mut ctx = ConnectionCtx::new();
 
-    while let Some((packet_id, mut data)) = try_read_frame(&mut pending, &mut socket, &mut read_buf, &mut ctx).await? {
+    let mut keep_alive = tokio::time::interval(std::time::Duration::from_secs(10));
+    let mut keep_alive_id: i64 = 0;
+
+    loop {
+        let frame = tokio::select! {
+            frame = try_read_frame(&mut pending, &mut socket, &mut read_buf, &mut ctx) => Some(frame),
+            _ = keep_alive.tick() => None,
+        };
+        let Some(frame) = frame else {
+            if ctx.protocol_state == ConnectionState::Play {
+                keep_alive_id += 1;
+                send_payload(&mut socket, &mut ctx, 0x23, &keep_alive_id.to_be_bytes()).await?;
+            }
+            continue;
+        };
+        let (packet_id, mut data) = match frame {
+            Ok(Some(f)) => f,
+            Ok(None) | Err(EngineError::ConnectionClosed) => break,
+            Err(e) => {
+                warn!("Read error: {}", e);
+                break;
+            }
+        };
         // Für Handshake: next_state aus dem Paket peeken
         let resolved_state = if ctx.protocol_state == ConnectionState::Handshake
             && packet_id == 0x00
@@ -153,7 +177,7 @@ async fn handle_connection(
             match DecodedPacket::resolve(resolved_state, packet_id, &mut data) {
                 Some(p) => p,
                 None => {
-                    warn!(
+                    debug!(
                         "Unknown packet: state={:?}, id={}, data_len={}",
                         resolved_state,
                         packet_id,
@@ -170,6 +194,10 @@ async fn handle_connection(
         if ctx.protocol_state == ConnectionState::Closed {
             break;
         }
+    }
+
+    if let Some(uuid) = ctx.uuid.as_deref().and_then(|u| uuid::Uuid::parse_str(u).ok()) {
+        engine.player_manager().remove_player(&uuid);
     }
 
     Ok(())
@@ -330,20 +358,16 @@ async fn handle_packet(
                     if ctx.pending_teleport_id == Some(confirm.teleport_id) {
                         ctx.pending_teleport_id = None;
                     }
-                    // TeleportConfirm empfangen → Start-Chunks senden
-                    if ctx.current_chunk.is_some() {
-                        send_chunks_around(socket, ctx, &engine).await?;
-                    }
                 }
                 DecodedPacket::PlayerPosition(pos) => {
-                    let new_chunk = ChunkCoord::from_block_pos(pos.x as i32, pos.z as i32);
+                    let new_chunk = ChunkCoord::from_block_pos(pos.x.floor() as i32, pos.z.floor() as i32);
                     if ctx.current_chunk != Some(new_chunk) {
                         ctx.current_chunk = Some(new_chunk);
                         send_chunks_around(socket, ctx, &engine).await?;
                     }
                 }
                 DecodedPacket::PlayerPositionAndRotation(pos) => {
-                    let new_chunk = ChunkCoord::from_block_pos(pos.x as i32, pos.z as i32);
+                    let new_chunk = ChunkCoord::from_block_pos(pos.x.floor() as i32, pos.z.floor() as i32);
                     if ctx.current_chunk != Some(new_chunk) {
                         ctx.current_chunk = Some(new_chunk);
                         send_chunks_around(socket, ctx, &engine).await?;
@@ -409,7 +433,6 @@ async fn send_initial_play_packets(
         pitch: 0.0,
         flags: 0,
         teleport_id,
-        dismount_vehicle: false,
     };
     position.encode(&mut position_payload)?;
     send_payload(
@@ -420,96 +443,41 @@ async fn send_initial_play_packets(
     )
     .await?;
 
-    // Aktuellen Chunk des Spielers setzen
-    ctx.current_chunk = Some(crate::chunk::ChunkCoord::from_block_pos(
-        spawn_pos.x as i32,
-        spawn_pos.z as i32,
-    ));
-    info!("Current chunk set: {:?}", ctx.current_chunk);
-
-    Ok(())
+    let chunk = ChunkCoord::from_block_pos(spawn_pos.x as i32, spawn_pos.z as i32);
+    ctx.current_chunk = Some(chunk);
+    send_chunks_around(socket, ctx, engine).await
 }
 
-/// Sendet den Start-Chunk um den Spieler herum (nur der aktuelle Chunk für M3).
+/// Sendet Center-Chunk und alle noch nicht gesendeten Chunks im Umkreis.
 async fn send_chunks_around(
     socket: &mut tokio::net::TcpStream,
     ctx: &mut ConnectionCtx,
     engine: &crate::EngineManager,
 ) -> Result<()> {
-    let current_chunk = match ctx.current_chunk {
-        Some(c) => c,
-        None => return Ok(()),
+    let Some(center) = ctx.current_chunk else {
+        return Ok(());
     };
 
-    info!("send_chunks_around: sending only spawn chunk {:?}", current_chunk);
+    // Set Center Chunk (0x4E): sonst verwirft der Client Chunks ausserhalb des Startbereichs
+    let mut payload = BytesMut::new();
+    codec::write_varint(&mut payload, center.x);
+    codec::write_varint(&mut payload, center.z);
+    send_payload(socket, ctx, 0x4E, &payload).await?;
 
-    // Chunk in Cache einfügen falls noch nicht vorhanden
-    {
-        let mut world_mgr = engine.world_manager();
-        if world_mgr.get_chunk(&current_chunk).is_none() {
-            let chunk = Chunk::new(current_chunk);
-            world_mgr.insert_chunk(current_chunk, chunk);
+    let vd = engine.config().view_distance;
+    // Entfernte Chunks vergessen, der Client entlaedt sie selbst
+    ctx.sent_chunks
+        .retain(|&(x, z)| (x - center.x).abs() <= vd && (z - center.z).abs() <= vd);
+
+    for x in center.x - vd..=center.x + vd {
+        for z in center.z - vd..=center.z + vd {
+            if ctx.sent_chunks.insert((x, z)) {
+                let mut payload = BytesMut::new();
+                MapChunkPacket { chunk_x: x, chunk_z: z }.encode(&mut payload)?;
+                send_payload(socket, ctx, MapChunkPacket::PACKET_ID, &payload).await?;
+            }
         }
     }
-
-    // Nur den einen Chunk senden
-    info!("send_chunks_around: sending chunk {:?}", current_chunk);
-    send_chunk_data(socket, ctx, &engine, current_chunk).await?;
-    info!("send_chunks_around: chunk {:?} sent", current_chunk);
-
-    Ok(())
-}
-
-/// Sendet einen einzelnen Chunk als MapChunkPacket an den Client.
-async fn send_chunk_data(
-    socket: &mut tokio::net::TcpStream,
-    ctx: &mut ConnectionCtx,
-    engine: &crate::EngineManager,
-    coord: ChunkCoord,
-) -> Result<()> {
-    info!("send_chunk_data: coord={:?}", coord);
-
-    let chunk = {
-        let world_mgr = engine.world_manager();
-        world_mgr.get_chunk(&coord).cloned()
-    }; // world_mgr Guard wird hier automatisch dropped
-
-    let _chunk = match chunk {
-        Some(c) => c,
-        None => {
-            info!("send_chunk_data: no chunk found for {:?}", coord);
-            return Ok(());
-        }
-    };
-
-    // Einfache Bitmask: alle 16 Sektionen als "leer" markiert (für M3 keine echten Blockdaten)
-    // Primary Bit Mask: Bit i = Sektion i enthält Daten
-    let primary_bit_mask: i32 = 0; // Keine Sektionen mit Daten (leerer Chunk)
-
-    // Komprimierte Daten: für M3 leere NBT (wird später mit named-binary-tag gefüllt)
-    let compressed_data: Vec<u8> = Vec::new();
-
-    info!(
-        "send_chunk_data: encoding MapChunkPacket (x={}, z={}, bit_mask={}, data_len={})",
-        coord.x, coord.z, primary_bit_mask, compressed_data.len()
-    );
-
-    let mut payload = BytesMut::new();
-    let map_chunk = MapChunkPacket {
-        chunk_x: coord.x,
-        chunk_z: coord.z,
-        full_chunk: false, // M3: keine echten Blockdaten, Client erwartet keine zusätzlichen Felder
-        primary_bit_mask,
-        compressed_data,
-    };
-    map_chunk.encode(&mut payload)?;
-    info!(
-        "send_chunk_data: payload len={}, sending...",
-        payload.len()
-    );
-    send_payload(socket, ctx, MapChunkPacket::PACKET_ID, &payload).await?;
-    info!("send_chunk_data: MapChunkPacket sent successfully for {:?}", coord);
-
     Ok(())
 }
 
@@ -547,23 +515,7 @@ async fn send_payload(
         (frame, false)
     };
 
-    // Detailliertes Byte-Dump Logging für Debugging
-    let frame_len = final_bytes.len();
-    let length_varint_size = codec::varint_size(inner.len() as i32);
-    info!(
-        "send_payload: packet_id={}, payload_len={}, inner_len={}, length_varint_size={}, frame_len={}",
-        packet_id,
-        payload.len(),
-        inner.len(),
-        length_varint_size,
-        frame_len
-    );
-    // Logge den kompletten Frame als Hex-Dump
-    let hex_dump: String = final_bytes.iter().map(|b| format!("{:02x}", b)).collect::<Vec<_>>().join(" ");
-    info!("send_payload: frame_hex_full={}", hex_dump);
-    // Logge die Roh-Payload (vor Kompression/Verschlüsselung) als String-Versuch
-    let payload_hex: String = payload.iter().map(|b| format!("{:02x}", b)).collect::<Vec<_>>().join(" ");
-    info!("send_payload: payload_hex_full={}", payload_hex);
+    debug!("send packet_id=0x{:02x}, len={}", packet_id, payload.len());
 
     // Verschlüsselung anwenden wenn aktiv
     let mut to_send = final_bytes;
@@ -633,9 +585,7 @@ async fn try_read_frame(
 
                 let packet_id = codec::read_varint(&mut decompressed)?;
                 let payload = decompressed;
-                // Logge empfangenes Paket (nach Dekrypterung/Dekompression)
-                let rx_hex: String = payload.iter().map(|b| format!("{:02x}", b)).collect::<Vec<_>>().join(" ");
-                info!("try_read_frame: recv packet_id={}, payload_hex={}", packet_id, rx_hex);
+                debug!("recv packet_id=0x{:02x}, len={}", packet_id, payload.len());
                 return Ok(Some((packet_id, payload)));
             } else {
                 read_more(socket, read_buf, pending, ctx).await?;

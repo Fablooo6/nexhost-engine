@@ -409,7 +409,6 @@ pub struct JoinGamePacket {
     pub is_flat: bool,
     pub death_location: Option<(String, i64)>,
     pub portal_cooldown: i32,
-    pub enforces_secure_chat: bool,
 }
 
 impl JoinGamePacket {
@@ -436,7 +435,6 @@ impl JoinGamePacket {
             is_flat: false,
             death_location: None,
             portal_cooldown: 0,
-            enforces_secure_chat: false,
         }
     }
 
@@ -459,7 +457,7 @@ impl JoinGamePacket {
         // Dimension Codec (NBT) — Full registry data for Protocol 763
         buf.extend_from_slice(&crate::protocol::versions::v1_20_1::packets::build_dimension_codec_nbt());
         // Dimension Type (NBT) — Active dimension
-        buf.extend_from_slice(&build_dimension_nbt(&self.dimension_type));
+        crate::protocol::codec::write_prefixed_string(buf, &self.dimension_type);
 
         // Dimension Name (Identifier String)
         crate::protocol::codec::write_prefixed_string(buf, &self.world_name);
@@ -490,9 +488,6 @@ impl JoinGamePacket {
         // Portal Cooldown als VarInt am Ende
         crate::protocol::codec::write_varint(buf, self.portal_cooldown);
 
-        // Enforces Secure Chat als Boolean
-        buf.put_u8(if self.enforces_secure_chat { 1 } else { 0 });
-
         Ok(())
     }
 
@@ -514,8 +509,7 @@ impl JoinGamePacket {
         }
 
         skip_nbt_root(data)?; // Dimension Codec NBT
-        skip_nbt_root(data)?; // Dimension Type NBT
-        let dimension_type = "minecraft:overworld".to_string();
+        let dimension_type = crate::protocol::codec::read_prefixed_string(data)?;
 
         // Dimension Name (Identifier String)
         let world_name = crate::protocol::codec::read_prefixed_string(data)?;
@@ -547,9 +541,6 @@ impl JoinGamePacket {
         // Portal Cooldown als VarInt am Ende
         let portal_cooldown = crate::protocol::codec::read_varint(data)?;
 
-        // Enforces Secure Chat als Boolean
-        let enforces_secure_chat = data.get_u8() != 0;
-
         Ok(Self {
             entity_id,
             is_hardcore,
@@ -568,337 +559,13 @@ impl JoinGamePacket {
             is_flat,
             death_location,
             portal_cooldown,
-            enforces_secure_chat,
         })
     }
 }
 
-/// Baut die Dimension Codec NBT für alle Dimensionen (1.19+ Format, Protocol 763).
-/// Korrekte NBT-Struktur laut wiki.vg für JoinGame Packet.
+/// Vollstaendiger Registry Codec von Vanilla 1.20.1 (Quelle: PrismarineJS/minecraft-data).
 pub(crate) fn build_dimension_codec_nbt() -> Vec<u8> {
-    // Minimal empty Dimension Codec NBT (client uses built-in defaults)
-    // Root Compound: TAG_Compound (0x0A) + empty name (0x0000) + TAG_End (0x00)
-    vec![0x0A, 0x00, 0x00, 0x00]
-}
-
-/// Schreibt einen Registry-Eintrag (Compound mit "type" und "value" List).
-fn nbt_write_registry_entry<F>(buf: &mut BytesMut, name: &str, type_str: &str, write_value: F)
-where
-    F: FnOnce(&mut BytesMut),
-{
-    nbt_write_compound_start(buf, name);
-    nbt_write_string_field(buf, "type", type_str);
-    write_value(buf);
-    nbt_write_compound_end(buf);
-}
-
-/// Schreibt eine Liste von Compounds (für "value" Felder).
-fn nbt_write_list_compounds<F>(buf: &mut BytesMut, name: &str, count: i32, write_element: F)
-where
-    F: Fn(&mut BytesMut),
-{
-    buf.put_u8(0x09); // List Tag
-    nbt_write_name(buf, name);
-    buf.put_u8(0x0A); // Element-Typ = Compound
-    buf.put_i32(count);
-    
-    for _ in 0..count {
-        // Listenelement: Compound ohne eigenen Tag/Name, direkt Felder
-        write_element(buf);
-        nbt_write_compound_end(buf); // Ende des Listenelement-Compounds
-    }
-}
-
-/// Schreibt ein Compound-Feld (Tag 0x0A + Name + Inhalt + 0x00).
-fn nbt_write_compound_field<F>(buf: &mut BytesMut, name: &str, write_content: F)
-where
-    F: FnOnce(&mut BytesMut),
-{
-    buf.put_u8(0x0A); // Compound Tag
-    nbt_write_name(buf, name);
-    write_content(buf);
-    nbt_write_compound_end(buf);
-}
-
-fn build_dimension_nbt(dimension: &str) -> Vec<u8> {
-    // Minimal empty Dimension Type NBT (client uses built-in defaults)
-    vec![0x0A, 0x00, 0x00, 0x00]
-}
-
-/// Schreibt Dimension-Element als NBT Compound (name="").
-fn write_dimension_element_compound(buf: &mut BytesMut, dimension: &str) {
-    // TAG_Compound (0x0A) + name="" (0x00 0x00)
-    buf.put_u8(0x0A);
-    buf.put_u16(0);
-    
-    let (coordinate_scale, has_ceiling, ultrawarm, natural, has_skylight, has_raids,
-        respawn_anchor_works, bed_works, logical_height, min_y, height, infiniburn, effects,
-        fixed_time) = match dimension {
-        "minecraft:the_nether" => (
-            8.0, true, true, false, false, false, true, false, 128, 0, 256,
-            "#minecraft:infiniburn_nether", "minecraft:the_nether", None,
-        ),
-        "minecraft:the_end" => (
-            1.0, false, false, false, false, false, false, false, 256, 0, 256,
-            "#minecraft:infiniburn_overworld", "minecraft:the_end", Some(6000),
-        ),
-        _ => (
-            1.0, false, false, true, true, true, false, true, 384, -64, 384,
-            "#minecraft:infiniburn_overworld", "minecraft:overworld", None,
-        ),
-    };
-
-    nbt_write_byte_field(buf, "piglin_safe", if dimension == "minecraft:the_nether" { 1 } else { 0 });
-    nbt_write_byte_field(buf, "has_ceiling", if has_ceiling { 1 } else { 0 });
-    nbt_write_byte_field(buf, "ultrawarm", if ultrawarm { 1 } else { 0 });
-    nbt_write_byte_field(buf, "natural", if natural { 1 } else { 0 });
-    nbt_write_float_field(buf, "ambient_light", 0.0);
-    if let Some(time) = fixed_time {
-        nbt_write_long_field(buf, "fixed_time", time);
-    }
-    nbt_write_string_field(buf, "infiniburn", infiniburn);
-    nbt_write_byte_field(buf, "respawn_anchor_works", if respawn_anchor_works { 1 } else { 0 });
-    nbt_write_byte_field(buf, "has_skylight", if has_skylight { 1 } else { 0 });
-    nbt_write_byte_field(buf, "bed_works", if bed_works { 1 } else { 0 });
-    nbt_write_string_field(buf, "effects", effects);
-    nbt_write_byte_field(buf, "has_raids", if has_raids { 1 } else { 0 });
-    nbt_write_double_field(buf, "coordinate_scale", coordinate_scale);
-    nbt_write_int_field(buf, "logical_height", logical_height);
-    nbt_write_int_field(buf, "min_y", min_y);
-    nbt_write_int_field(buf, "height", height);
-    nbt_write_int_field(buf, "monster_spawn_block_light_limit", 0);
-    // monster_spawn_light_level compound
-    nbt_write_compound_start(buf, "monster_spawn_light_level");
-    nbt_write_string_field(buf, "type", "minecraft:uniform");
-    nbt_write_compound_start(buf, "value");
-    nbt_write_int_field(buf, "max_inclusive", 7);
-    nbt_write_int_field(buf, "min_inclusive", 0);
-    nbt_write_compound_end(buf);
-    nbt_write_compound_end(buf);
-    
-    // End of compound
-    nbt_write_compound_end(buf);
-}
-
-/// Schreibt Biome-Element als NBT Compound (name="").
-fn write_biome_element_compound(buf: &mut BytesMut) {
-    buf.put_u8(0x0A);
-    buf.put_u16(0);
-    
-    nbt_write_byte_field(buf, "has_precipitation", 1);
-    nbt_write_float_field(buf, "temperature", 0.8);
-    nbt_write_float_field(buf, "downfall", 0.4);
-
-    // effects-Compound
-    nbt_write_compound_start(buf, "effects");
-    nbt_write_int_field(buf, "sky_color", 8364543);
-    nbt_write_int_field(buf, "water_fog_color", 4341314);
-    nbt_write_int_field(buf, "fog_color", 12638463);
-    nbt_write_int_field(buf, "water_color", 4159204);
-    nbt_write_compound_start(buf, "mood_sound");
-    nbt_write_int_field(buf, "tick_delay", 6000);
-    nbt_write_double_field(buf, "offset", 2.0);
-    nbt_write_string_field(buf, "sound", "minecraft:ambient.cave");
-    nbt_write_int_field(buf, "block_search_extent", 8);
-    nbt_write_compound_end(buf);
-    nbt_write_compound_end(buf);
-    
-    nbt_write_compound_end(buf);
-}
-
-/// Schreibt Chat-Type-Element als NBT Compound (name="").
-fn write_chat_type_element_compound(buf: &mut BytesMut) {
-    buf.put_u8(0x0A);
-    buf.put_u16(0);
-    
-    nbt_write_compound_start(buf, "chat");
-    nbt_write_string_field(buf, "translation_key", "chat.type.text");
-    nbt_write_list_start(buf, "parameters", 0x08, 2);
-    nbt_write_nbt_string_value(buf, "sender");
-    nbt_write_nbt_string_value(buf, "content");
-    nbt_write_compound_end(buf);
-
-    nbt_write_compound_start(buf, "narration");
-    nbt_write_string_field(buf, "translation_key", "chat.type.text.narration");
-    nbt_write_list_start(buf, "parameters", 0x08, 2);
-    nbt_write_nbt_string_value(buf, "sender");
-    nbt_write_nbt_string_value(buf, "content");
-    nbt_write_compound_end(buf);
-    
-    nbt_write_compound_end(buf);
-}
-
-/// Schreibt Damage-Type-Element als NBT Compound (name="").
-fn write_damage_type_element_compound(buf: &mut BytesMut) {
-    buf.put_u8(0x0A);
-    buf.put_u16(0);
-    
-    nbt_write_string_field(buf, "message_id", "generic");
-    nbt_write_string_field(buf, "scaling", "never");
-    nbt_write_float_field(buf, "exhaustion", 0.0);
-    
-    nbt_write_compound_end(buf);
-}
-
-/// Beginnt einen Compound-Eintrag (Tag 0x0A + Name).
-fn nbt_write_compound_start(buf: &mut BytesMut, name: &str) {
-    buf.put_u8(0x0A);
-    nbt_write_name(buf, name);
-}
-
-/// Beendet einen Compound mit TAG_End (0x00).
-fn nbt_write_compound_end(buf: &mut BytesMut) {
-    buf.put_u8(0x00);
-}
-
-/// Beginnt eine Liste (Tag 0x09 + Name + Element-Type + Count).
-fn nbt_write_list_start(buf: &mut BytesMut, name: &str, element_type: u8, count: i32) {
-    buf.put_u8(0x09);
-    nbt_write_name(buf, name);
-    buf.put_u8(element_type);
-    buf.put_i32(count);
-}
-
-/// Schreibt ein String-Feld in einen Compound (0x08 + Name + Länge + Wert).
-fn nbt_write_string_field(buf: &mut BytesMut, name: &str, value: &str) {
-    buf.put_u8(0x08);
-    nbt_write_name(buf, name);
-    let bytes = value.as_bytes();
-    buf.put_u16(bytes.len() as u16);
-    buf.extend_from_slice(bytes);
-}
-
-/// Schreibt ein Int-Feld in einen Compound (0x03 + Name + Wert).
-fn nbt_write_int_field(buf: &mut BytesMut, name: &str, value: i32) {
-    buf.put_u8(0x03);
-    nbt_write_name(buf, name);
-    buf.put_i32(value);
-}
-
-/// Schreibt ein Byte-Feld in einen Compound (0x01 + Name + Wert).
-fn nbt_write_byte_field(buf: &mut BytesMut, name: &str, value: u8) {
-    buf.put_u8(0x01);
-    nbt_write_name(buf, name);
-    buf.put_u8(value);
-}
-
-/// Schreibt ein Float-Feld in einen Compound (0x05 + Name + Wert).
-fn nbt_write_float_field(buf: &mut BytesMut, name: &str, value: f32) {
-    buf.put_u8(0x05);
-    nbt_write_name(buf, name);
-    buf.put_f32(value);
-}
-
-/// Schreibt ein Double-Feld in einen Compound (0x06 + Name + Wert).
-fn nbt_write_double_field(buf: &mut BytesMut, name: &str, value: f64) {
-    buf.put_u8(0x06);
-    nbt_write_name(buf, name);
-    buf.put_f64(value);
-}
-
-/// Schreibt ein Long-Feld in einen Compound (0x04 + Name + Wert).
-fn nbt_write_long_field(buf: &mut BytesMut, name: &str, value: i64) {
-    buf.put_u8(0x04);
-    nbt_write_name(buf, name);
-    buf.put_i64(value);
-}
-
-/// Schreibt einen NBT-Eintragsnamen (2 Bytes Länge + UTF-8)
-fn nbt_write_name(buf: &mut BytesMut, name: &str) {
-    let bytes = name.as_bytes();
-    buf.put_u16(bytes.len() as u16);
-    buf.extend_from_slice(bytes);
-}
-
-/// Baut ein Dimension-Element Compound (alle Pflicht-Properties laut wiki.vg).
-fn nbt_write_dimension_element(buf: &mut BytesMut, dimension: &str) {
-    let (coordinate_scale, has_ceiling, ultrawarm, natural, has_skylight, has_raids,
-        respawn_anchor_works, bed_works, logical_height, min_y, height, infiniburn, effects,
-        fixed_time) = match dimension {
-        "minecraft:the_nether" => (
-            8.0, true, true, false, false, false, true, false, 128, 0, 256,
-            "#minecraft:infiniburn_nether", "minecraft:the_nether", None,
-        ),
-        "minecraft:the_end" => (
-            1.0, false, false, false, false, false, false, false, 256, 0, 256,
-            "#minecraft:infiniburn_overworld", "minecraft:the_end", Some(6000),
-        ),
-        _ => (
-            1.0, false, false, true, true, true, false, true, 384, -64, 384,
-            "#minecraft:infiniburn_overworld", "minecraft:overworld", None,
-        ),
-    };
-
-    nbt_write_byte_field(buf, "piglin_safe", if dimension == "minecraft:the_nether" { 1 } else { 0 });
-    nbt_write_byte_field(buf, "has_ceiling", if has_ceiling { 1 } else { 0 });
-    nbt_write_byte_field(buf, "ultrawarm", if ultrawarm { 1 } else { 0 });
-    nbt_write_byte_field(buf, "natural", if natural { 1 } else { 0 });
-    nbt_write_float_field(buf, "ambient_light", 0.0);
-    if let Some(time) = fixed_time {
-        nbt_write_long_field(buf, "fixed_time", time);
-    }
-    nbt_write_string_field(buf, "infiniburn", infiniburn);
-    nbt_write_byte_field(buf, "respawn_anchor_works", if respawn_anchor_works { 1 } else { 0 });
-    nbt_write_byte_field(buf, "has_skylight", if has_skylight { 1 } else { 0 });
-    nbt_write_byte_field(buf, "bed_works", if bed_works { 1 } else { 0 });
-    nbt_write_string_field(buf, "effects", effects);
-    nbt_write_byte_field(buf, "has_raids", if has_raids { 1 } else { 0 });
-    nbt_write_double_field(buf, "coordinate_scale", coordinate_scale);
-    nbt_write_int_field(buf, "logical_height", logical_height);
-    nbt_write_int_field(buf, "min_y", min_y);
-    nbt_write_int_field(buf, "height", height);
-    nbt_write_int_field(buf, "monster_spawn_block_light_limit", 0);
-    nbt_write_compound_start(buf, "monster_spawn_light_level");
-    nbt_write_string_field(buf, "type", "minecraft:uniform");
-    nbt_write_compound_start(buf, "value");
-    nbt_write_int_field(buf, "max_inclusive", 7);
-    nbt_write_int_field(buf, "min_inclusive", 0);
-    nbt_write_compound_end(buf);
-    nbt_write_compound_end(buf);
-}
-
-/// Baut ein Biome-Element Compound (für minecraft:worldgen/biome).
-fn nbt_write_biome_element(buf: &mut BytesMut) {
-    nbt_write_byte_field(buf, "has_precipitation", 1);
-    nbt_write_float_field(buf, "temperature", 0.8);
-    nbt_write_float_field(buf, "downfall", 0.4);
-
-    // effects-Compound (wird vom Client erwartet)
-    nbt_write_compound_start(buf, "effects");
-    nbt_write_int_field(buf, "sky_color", 8364543);
-    nbt_write_int_field(buf, "water_fog_color", 4341314);
-    nbt_write_int_field(buf, "fog_color", 12638463);
-    nbt_write_int_field(buf, "water_color", 4159204);
-    nbt_write_compound_start(buf, "mood_sound");
-    nbt_write_int_field(buf, "tick_delay", 6000);
-    nbt_write_double_field(buf, "offset", 2.0);
-    nbt_write_string_field(buf, "sound", "minecraft:ambient.cave");
-    nbt_write_int_field(buf, "block_search_extent", 8);
-    nbt_write_compound_end(buf);
-    nbt_write_compound_end(buf);
-}
-
-/// Baut ein Chat-Type-Element Compound (für minecraft:chat_type).
-fn nbt_write_chat_type_element(buf: &mut BytesMut) {
-    nbt_write_compound_start(buf, "chat");
-    nbt_write_string_field(buf, "translation_key", "chat.type.text");
-    nbt_write_list_start(buf, "parameters", 0x08, 2);
-    nbt_write_nbt_string_value(buf, "sender");
-    nbt_write_nbt_string_value(buf, "content");
-    nbt_write_compound_end(buf);
-
-    nbt_write_compound_start(buf, "narration");
-    nbt_write_string_field(buf, "translation_key", "chat.type.text.narration");
-    nbt_write_list_start(buf, "parameters", 0x08, 2);
-    nbt_write_nbt_string_value(buf, "sender");
-    nbt_write_nbt_string_value(buf, "content");
-    nbt_write_compound_end(buf);
-}
-
-fn nbt_write_nbt_string_value(buf: &mut BytesMut, value: &str) {
-    let bytes = value.as_bytes();
-    buf.put_u16(bytes.len() as u16);
-    buf.extend_from_slice(bytes);
+    include_bytes!("registry_codec.nbt").to_vec()
 }
 
 fn skip_nbt_root(data: &mut BytesMut) -> Result<()> {
@@ -980,50 +647,44 @@ fn skip_nbt_payload(data: &mut BytesMut, tag: u8) -> Result<()> {
     }
 }
 
-/// Map Chunk packet (0x14, S→C, Play).
-/// Überträgt Chunk-Daten an den Client.
+/// Chunk Data and Update Light (S->C, 0x24).
 #[derive(Debug, Clone)]
 pub struct MapChunkPacket {
     pub chunk_x: i32,
     pub chunk_z: i32,
-    pub full_chunk: bool,
-    pub primary_bit_mask: i32, // Bitmask für enthaltene Sektionen
-    pub compressed_data: Vec<u8>, // NBT-komprimierte Chunk-Daten
 }
 
 impl MapChunkPacket {
     pub const PACKET_ID: i32 = 0x24;
     pub const STATE: ConnectionState = ConnectionState::Play;
 
+    /// Flache Testwelt: Stein bis y=63, darueber Luft.
     pub fn encode(&self, buf: &mut BytesMut) -> Result<()> {
-        crate::protocol::codec::write_varint(buf, self.chunk_x);
-        crate::protocol::codec::write_varint(buf, self.chunk_z);
-        buf.put_u8(if self.full_chunk { 1 } else { 0 });
-        crate::protocol::codec::write_varint(buf, self.primary_bit_mask);
-        crate::protocol::codec::write_varint(buf, self.compressed_data.len() as i32);
-        buf.extend_from_slice(&self.compressed_data);
-        Ok(())
-    }
+        use crate::protocol::codec::write_varint;
+        buf.put_i32(self.chunk_x);
+        buf.put_i32(self.chunk_z);
+        buf.extend_from_slice(&[0x0A, 0, 0, 0]); // Heightmaps: leeres NBT-Compound
 
-    pub fn decode(data: &mut BytesMut) -> Result<Self> {
-        let chunk_x = crate::protocol::codec::read_varint(data)?;
-        let chunk_z = crate::protocol::codec::read_varint(data)?;
-        let full_chunk = data.get_u8() != 0;
-        let primary_bit_mask = crate::protocol::codec::read_varint(data)?;
-        let data_len = crate::protocol::codec::read_varint(data)? as usize;
-        if data.remaining() < data_len {
-            return Err(crate::error::EngineError::from(
-                crate::error::ProtocolError::UnexpectedEof,
-            ));
+        let mut data = BytesMut::new();
+        for section in 0..24 {
+            let stone = section < 8;
+            data.put_i16(if stone { 4096 } else { 0 });
+            data.put_u8(0); // Block-Palette mit nur einem Wert
+            write_varint(&mut data, if stone { 1 } else { 0 });
+            write_varint(&mut data, 0);
+            data.put_u8(0); // Biom-Palette mit nur einem Wert
+            write_varint(&mut data, 0);
+            write_varint(&mut data, 0);
         }
-        let compressed_data = data.copy_to_bytes(data_len).to_vec();
-        Ok(Self {
-            chunk_x,
-            chunk_z,
-            full_chunk,
-            primary_bit_mask,
-            compressed_data,
-        })
+        write_varint(buf, data.len() as i32);
+        buf.extend_from_slice(&data);
+
+        write_varint(buf, 0); // Block Entities
+        // 4 Licht-Bitsets + 2 Licht-Arrays, alle leer
+        for _ in 0..6 {
+            write_varint(buf, 0);
+        }
+        Ok(())
     }
 }
 
@@ -1040,11 +701,10 @@ pub struct PlayerPositionAndLookPacket {
     pub pitch: f32,
     pub flags: u8,
     pub teleport_id: i32,
-    pub dismount_vehicle: bool,
 }
 
 impl PlayerPositionAndLookPacket {
-    pub const PACKET_ID: i32 = 0x3E;
+    pub const PACKET_ID: i32 = 0x3C;
     pub const STATE: ConnectionState = ConnectionState::Play;
 
     pub fn encode(&self, buf: &mut BytesMut) -> Result<()> {
@@ -1055,7 +715,6 @@ impl PlayerPositionAndLookPacket {
         buf.put_f32(self.pitch);
         buf.put_u8(self.flags);
         crate::protocol::codec::write_varint(buf, self.teleport_id);
-        buf.put_u8(if self.dismount_vehicle { 1 } else { 0 });
         Ok(())
     }
 
@@ -1067,7 +726,6 @@ impl PlayerPositionAndLookPacket {
         let pitch = data.get_f32();
         let flags = data.get_u8();
         let teleport_id = crate::protocol::codec::read_varint(data)?;
-        let dismount_vehicle = data.get_u8() != 0;
         Ok(Self {
             x,
             y,
@@ -1076,7 +734,6 @@ impl PlayerPositionAndLookPacket {
             pitch,
             flags,
             teleport_id,
-            dismount_vehicle,
         })
     }
 }

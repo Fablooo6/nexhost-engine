@@ -36,7 +36,7 @@ impl World {
         Self {
             dimension,
             chunks: ChunkCache::default(),
-            spawn_position: Position::default(),
+            spawn_position: Position { x: 0.5, y: 64.0, z: 0.5, ..Default::default() },
             view_distance,
         }
     }
