@@ -3,19 +3,25 @@
 use crate::authentication::{AesEncryption, Authenticator, COMPRESSION_THRESHOLD, VerifyToken};
 use crate::chunk::ChunkCoord;
 use crate::error::{ConnectionState, EngineError, Result};
+use crate::network::events::{EventBroadcaster, PlayerEvent};
+use crate::player::Position;
 use crate::protocol::codec;
 use crate::protocol::versions::v1_20_1::packets::{
-    DecodedPacket, EncryptionRequestPacket, HandshakePacket, JoinGamePacket, LoginSuccessPacket,
-    MapChunkPacket, PlayerPositionAndLookPacket, SpawnPositionPacket,
+    DecodedPacket, EncryptionRequestPacket, EntityDestroyPacket, EntityHeadRotationPacket,
+    EntityTeleportPacket, GameProfile, HandshakePacket, LoginSuccessPacket,
+    MapChunkPacket, NamedEntitySpawnPacket, PlayerInfoEntry, PlayerInfoRemovePacket,
+    PlayerInfoUpdatePacket,
 };
 use crate::EngineManager;
 use bytes::{Buf, BytesMut};
 use flate2::write::ZlibEncoder;
 use flate2::Compression;
+use std::collections::HashSet;
 use std::io::Write;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tracing::{debug, error, info, warn};
+use uuid::Uuid;
 
 /// Kompressions-Zustand pro Verbindung.
 struct CompressionState {
@@ -35,6 +41,9 @@ struct ConnectionCtx {
     entity_id: Option<i32>,
     current_chunk: Option<ChunkCoord>,
     sent_chunks: std::collections::HashSet<(i32, i32)>,
+    known_players: HashSet<Uuid>,
+    own_uuid: Option<Uuid>,
+    own_entity_id: Option<i32>,
 }
 
 impl ConnectionCtx {
@@ -53,6 +62,9 @@ impl ConnectionCtx {
             entity_id: None,
             current_chunk: None,
             sent_chunks: Default::default(),
+            known_players: HashSet::new(),
+            own_uuid: None,
+            own_entity_id: None,
         }
     }
 }
@@ -110,94 +122,144 @@ async fn handle_connection(
     let mut keep_alive = tokio::time::interval(std::time::Duration::from_secs(10));
     let mut keep_alive_id: i64 = 0;
 
+    // Event receiver (set after login)
+    let mut event_rx: Option<tokio::sync::broadcast::Receiver<PlayerEvent>> = None;
+
     loop {
-        let frame = tokio::select! {
-            frame = try_read_frame(&mut pending, &mut socket, &mut read_buf, &mut ctx) => Some(frame),
-            _ = keep_alive.tick() => None,
-        };
-        let Some(frame) = frame else {
-            if ctx.protocol_state == ConnectionState::Play {
-                keep_alive_id += 1;
-                send_payload(&mut socket, &mut ctx, 0x23, &keep_alive_id.to_be_bytes()).await?;
-            }
-            continue;
-        };
-        let (packet_id, mut data) = match frame {
-            Ok(Some(f)) => f,
-            Ok(None) | Err(EngineError::ConnectionClosed) => break,
-            Err(e) => {
-                warn!("Read error: {}", e);
-                break;
-            }
-        };
-        // Für Handshake: next_state aus dem Paket peeken
-        let resolved_state = if ctx.protocol_state == ConnectionState::Handshake
-            && packet_id == 0x00
-        {
-            let mut d = data.clone();
-            let _pv = match codec::read_varint(&mut d) {
-                Ok(v) => v,
-                Err(_) => ctx.protocol_state as i32, // Can't parse, stay
-            };
-            let _addr_len = match codec::read_varint(&mut d)? as usize {
-                l if d.remaining() >= l => l,
-                _ => return Err(EngineError::from(crate::error::ProtocolError::UnexpectedEof)),
-            };
-            d.advance(_addr_len);
-            if d.remaining() < 2 {
-                return Err(EngineError::from(crate::error::ProtocolError::UnexpectedEof));
-            }
-            d.advance(2); // port
-            let next_state = match codec::read_varint(&mut d) {
-                Ok(ns) => match ns {
-                    1 => ConnectionState::Status,
-                    2 => ConnectionState::Login,
-                    _ => ConnectionState::Handshake,
-                },
-                Err(_) => ctx.protocol_state,
-            };
-            next_state
-        } else {
-            ctx.protocol_state
-        };
+        tokio::select! {
+            frame = try_read_frame(&mut pending, &mut socket, &mut read_buf, &mut ctx) => {
+                let frame = match frame {
+                    Ok(Some(f)) => f,
+                    Ok(None) => {
+                        if ctx.protocol_state == ConnectionState::Play {
+                            keep_alive_id += 1;
+                            send_payload(&mut socket, &mut ctx, 0x23, &keep_alive_id.to_be_bytes()).await?;
+                        }
+                        continue;
+                    }
+                    Err(EngineError::ConnectionClosed) => break,
+                    Err(e) => {
+                        warn!("Read error: {}", e);
+                        break;
+                    }
+                };
+                let (packet_id, mut data) = frame;
 
-        let packet = if ctx.protocol_state == ConnectionState::Handshake && packet_id == 0x00 {
-            // Handshake-Paket direkt dekodieren (nicht über Registry mit geändertem State)
-            match HandshakePacket::decode(&mut data) {
-                Ok(hs) => DecodedPacket::Handshake(hs),
-                Err(_) => {
-                    warn!(
-                        "Failed to decode Handshake packet, data_len={}",
-                        data.len()
-                    );
-                    continue;
+                // Für Handshake: next_state aus dem Paket peeken
+                let resolved_state = if ctx.protocol_state == ConnectionState::Handshake
+                    && packet_id == 0x00
+                {
+                    let mut d = data.clone();
+                    let _pv = match codec::read_varint(&mut d) {
+                        Ok(v) => v,
+                        Err(_) => ctx.protocol_state as i32,
+                    };
+                    let _addr_len = match codec::read_varint(&mut d)? as usize {
+                        l if d.remaining() >= l => l,
+                        _ => return Err(EngineError::from(crate::error::ProtocolError::UnexpectedEof)),
+                    };
+                    d.advance(_addr_len);
+                    if d.remaining() < 2 {
+                        return Err(EngineError::from(crate::error::ProtocolError::UnexpectedEof));
+                    }
+                    d.advance(2); // port
+                    let next_state = match codec::read_varint(&mut d) {
+                        Ok(ns) => match ns {
+                            1 => ConnectionState::Status,
+                            2 => ConnectionState::Login,
+                            _ => ConnectionState::Handshake,
+                        },
+                        Err(_) => ctx.protocol_state,
+                    };
+                    next_state
+                } else {
+                    ctx.protocol_state
+                };
+
+                let packet = if ctx.protocol_state == ConnectionState::Handshake && packet_id == 0x00 {
+                    match HandshakePacket::decode(&mut data) {
+                        Ok(hs) => DecodedPacket::Handshake(hs),
+                        Err(_) => {
+                            warn!("Failed to decode Handshake packet, data_len={}", data.len());
+                            continue;
+                        }
+                    }
+                } else {
+                    match DecodedPacket::resolve(resolved_state, packet_id, &mut data) {
+                        Some(p) => p,
+                        None => {
+                            debug!(
+                                "Unknown packet: state={:?}, id={}, data_len={}",
+                                resolved_state, packet_id, data.len()
+                            );
+                            continue;
+                        }
+                    }
+                };
+                ctx.protocol_state = resolved_state;
+
+                handle_packet(&mut socket, &mut ctx, packet, &engine).await?;
+
+                // Subscribe to events after login completes (state changes to Play and we have a UUID)
+                if ctx.protocol_state == ConnectionState::Play
+                    && event_rx.is_none()
+                    && ctx.own_uuid.is_some()
+                {
+                    event_rx = Some(engine.event_tx().subscribe());
+                    
+                    // Send existing players to new player
+                    send_existing_players(&mut socket, &mut ctx, &engine).await?;
+                    
+                    // Broadcast join to other players
+                    let spawn_pos = {
+                        let world_mgr = engine.world_manager();
+                        world_mgr.get_spawn_position()
+                    };
+                    let position = Position {
+                        x: spawn_pos.x,
+                        y: spawn_pos.y,
+                        z: spawn_pos.z,
+                        yaw: 0.0,
+                        pitch: 0.0,
+                        on_ground: true,
+                    };
+                    if let (Some(uuid), Some(username), Some(entity_id)) = (
+                        ctx.own_uuid,
+                        ctx.username.take(),
+                        ctx.own_entity_id,
+                    ) {
+                        let _ = engine.event_tx().send_join(uuid, username, entity_id, position);
+                    }
+                }
+
+                if ctx.protocol_state == ConnectionState::Closed {
+                    break;
                 }
             }
-        } else {
-            match DecodedPacket::resolve(resolved_state, packet_id, &mut data) {
-                Some(p) => p,
-                None => {
-                    debug!(
-                        "Unknown packet: state={:?}, id={}, data_len={}",
-                        resolved_state,
-                        packet_id,
-                        data.len()
-                    );
-                    continue;
+            _ = keep_alive.tick() => {
+                if ctx.protocol_state == ConnectionState::Play {
+                    keep_alive_id += 1;
+                    send_payload(&mut socket, &mut ctx, 0x23, &keep_alive_id.to_be_bytes()).await?;
+                }
+            }
+            event = async {
+                if let Some(rx) = &mut event_rx {
+                    rx.recv().await
+                } else {
+                    std::future::pending().await
+                }
+            } => {
+                if let Ok(player_event) = event {
+                    handle_player_event(&mut socket, &mut ctx, player_event).await?;
                 }
             }
         };
-        ctx.protocol_state = resolved_state;
-
-        handle_packet(&mut socket, &mut ctx, packet, &engine).await?;
-
-        if ctx.protocol_state == ConnectionState::Closed {
-            break;
-        }
     }
 
-    if let Some(uuid) = ctx.uuid.as_deref().and_then(|u| uuid::Uuid::parse_str(u).ok()) {
+    // Cleanup on disconnect
+    if let Some(uuid) = ctx.own_uuid {
         engine.player_manager().remove_player(&uuid);
+        let _ = engine.event_tx().send_leave(uuid, ctx.own_entity_id.unwrap_or(0));
     }
 
     Ok(())
@@ -220,8 +282,7 @@ async fn handle_packet(
                 if hs.protocol_version != engine.config().protocol_version {
                     warn!(
                         "Protocol version mismatch: expected {}, got {}",
-                        engine.config().protocol_version,
-                        hs.protocol_version
+                        engine.config().protocol_version, hs.protocol_version
                     );
                 }
             }
@@ -239,8 +300,7 @@ async fn handle_packet(
                     send_payload(socket, ctx, crate::protocol::versions::v1_20_1::packets::StatusResponsePacket::PACKET_ID, &response).await?;
                 }
                 DecodedPacket::StatusPing(ping) => {
-                    let pong =
-                        crate::protocol::versions::v1_20_1::registry::build_status_pong(ping.payload);
+                    let pong = crate::protocol::versions::v1_20_1::registry::build_status_pong(ping.payload);
                     send_payload(socket, ctx, crate::protocol::versions::v1_20_1::packets::StatusPongPacket::PACKET_ID, &pong).await?;
                 }
                 _ => {}
@@ -281,8 +341,6 @@ async fn handle_packet(
                     };
                     enc_req.encode(&mut payload)?;
                     send_payload(socket, ctx, EncryptionRequestPacket::PACKET_ID, &payload).await?;
-
-                    // Bleibt in Login, wartet auf EncryptionResponse
                 }
                 DecodedPacket::EncryptionResponse(enc_resp) => {
                     let expected_token = ctx
@@ -316,6 +374,8 @@ async fn handle_packet(
                         (player.uuid, player.username.clone(), player.entity_id)
                     };
                     ctx.uuid = Some(player_uuid.to_string());
+                    ctx.own_uuid = Some(player_uuid);
+                    ctx.own_entity_id = Some(player_entity_id);
 
                     info!(
                         "Player authenticated: {} (uuid={}, entity_id={})",
@@ -324,12 +384,11 @@ async fn handle_packet(
 
                     // Login Success senden (S→C)
                     let mut success_payload = BytesMut::new();
-                    let success =
-                        crate::protocol::versions::v1_20_1::packets::LoginSuccessPacket {
-                            uuid: player_uuid,
-                            username: player_username,
-                            properties: Vec::new(),
-                        };
+                    let success = crate::protocol::versions::v1_20_1::packets::LoginSuccessPacket {
+                        uuid: player_uuid,
+                        username: player_username,
+                        properties: Vec::new(),
+                    };
                     success.encode(&mut success_payload)?;
                     send_payload(
                         socket,
@@ -365,12 +424,50 @@ async fn handle_packet(
                         ctx.current_chunk = Some(new_chunk);
                         send_chunks_around(socket, ctx, &engine).await?;
                     }
+                    // Update position and broadcast move
+                    if let Some(uuid) = ctx.own_uuid {
+                        let position = Position {
+                            x: pos.x,
+                            y: pos.y,
+                            z: pos.z,
+                            yaw: 0.0,
+                            pitch: 0.0,
+                            on_ground: pos.on_ground,
+                        };
+                        engine.player_manager().update_position(&uuid, position);
+                        let _ = engine.event_tx().send_move(uuid, ctx.own_entity_id.unwrap_or(0), position);
+                    }
                 }
                 DecodedPacket::PlayerPositionAndRotation(pos) => {
                     let new_chunk = ChunkCoord::from_block_pos(pos.x.floor() as i32, pos.z.floor() as i32);
                     if ctx.current_chunk != Some(new_chunk) {
                         ctx.current_chunk = Some(new_chunk);
                         send_chunks_around(socket, ctx, &engine).await?;
+                    }
+                    // Update position and broadcast move
+                    if let Some(uuid) = ctx.own_uuid {
+                        let position = Position {
+                            x: pos.x,
+                            y: pos.y,
+                            z: pos.z,
+                            yaw: pos.yaw,
+                            pitch: pos.pitch,
+                            on_ground: pos.on_ground,
+                        };
+                        engine.player_manager().update_position(&uuid, position);
+                        let _ = engine.event_tx().send_move(uuid, ctx.own_entity_id.unwrap_or(0), position);
+                    }
+                }
+                DecodedPacket::PlayerRotation(pos) => {
+                    // Update rotation and broadcast move
+                    if let Some(uuid) = ctx.own_uuid {
+                        if let Some(player) = engine.player_manager().get_player_mut(&uuid) {
+                            player.position.yaw = pos.yaw;
+                            player.position.pitch = pos.pitch;
+                            player.position.on_ground = pos.on_ground;
+                            let position = player.position;
+                            let _ = engine.event_tx().send_move(uuid, ctx.own_entity_id.unwrap_or(0), position);
+                        }
                     }
                 }
                 _ => {}
@@ -481,6 +578,171 @@ async fn send_chunks_around(
     Ok(())
 }
 
+/// Sendet alle existierenden Spieler an den neuen Spieler (PlayerInfoUpdate + NamedEntitySpawn).
+async fn send_existing_players(
+    socket: &mut tokio::net::TcpStream,
+    ctx: &mut ConnectionCtx,
+    engine: &crate::EngineManager,
+) -> Result<()> {
+    let players = {
+        let player_mgr = engine.player_manager();
+        player_mgr.get_all_players()
+    };
+
+    for player in players {
+        if player.uuid == ctx.own_uuid.unwrap_or(Uuid::nil()) {
+            continue;
+        }
+
+        // PlayerInfoUpdate: add_player (action = 0x01)
+        let mut info_payload = BytesMut::new();
+        let info_packet = PlayerInfoUpdatePacket {
+            action: 0x01,
+            entries: vec![PlayerInfoEntry {
+                uuid: player.uuid,
+                profile: Some(GameProfile {
+                    name: player.username.clone(),
+                    properties: Vec::new(),
+                }),
+                gamemode: Some(player.gamemode as i32),
+                listed: Some(true),
+                latency: Some(0),
+                display_name: None,
+            }],
+        };
+        info_packet.encode(&mut info_payload)?;
+        send_payload(socket, ctx, PlayerInfoUpdatePacket::PACKET_ID, &info_payload).await?;
+
+        // NamedEntitySpawn
+        let mut spawn_payload = BytesMut::new();
+        let spawn_packet = NamedEntitySpawnPacket {
+            entity_id: player.entity_id,
+            player_uuid: player.uuid,
+            x: player.position.x,
+            y: player.position.y,
+            z: player.position.z,
+            yaw: (player.position.yaw * 256.0 / 360.0) as i8,
+            pitch: (player.position.pitch * 256.0 / 360.0) as i8,
+        };
+        spawn_packet.encode(&mut spawn_payload)?;
+        send_payload(socket, ctx, NamedEntitySpawnPacket::PACKET_ID, &spawn_payload).await?;
+
+        ctx.known_players.insert(player.uuid);
+    }
+
+    Ok(())
+}
+
+/// Verarbeitet PlayerEvent und sendet entsprechende Pakete an den Client.
+async fn handle_player_event(
+    socket: &mut tokio::net::TcpStream,
+    ctx: &mut ConnectionCtx,
+    event: PlayerEvent,
+) -> Result<()> {
+    // Ignore events for self
+    if let Some(own_uuid) = ctx.own_uuid {
+        match &event {
+            PlayerEvent::Join { uuid, .. } | PlayerEvent::Move { uuid, .. } | PlayerEvent::Leave { uuid, .. } => {
+                if *uuid == own_uuid {
+                    return Ok(());
+                }
+            }
+        }
+    }
+
+    match event {
+        PlayerEvent::Join { uuid, username, entity_id, position } => {
+            // PlayerInfoUpdate: add_player
+            let mut info_payload = BytesMut::new();
+            let info_packet = PlayerInfoUpdatePacket {
+                action: 0x01,
+                entries: vec![PlayerInfoEntry {
+                    uuid,
+                    profile: Some(GameProfile {
+                        name: username,
+                        properties: Vec::new(),
+                    }),
+                    gamemode: Some(0),
+                    listed: Some(true),
+                    latency: Some(0),
+                    display_name: None,
+                }],
+            };
+            info_packet.encode(&mut info_payload)?;
+            send_payload(socket, ctx, PlayerInfoUpdatePacket::PACKET_ID, &info_payload).await?;
+
+            // NamedEntitySpawn
+            let mut spawn_payload = BytesMut::new();
+            let spawn_packet = NamedEntitySpawnPacket {
+                entity_id,
+                player_uuid: uuid,
+                x: position.x,
+                y: position.y,
+                z: position.z,
+                yaw: (position.yaw * 256.0 / 360.0) as i8,
+                pitch: (position.pitch * 256.0 / 360.0) as i8,
+            };
+            spawn_packet.encode(&mut spawn_payload)?;
+            send_payload(socket, ctx, NamedEntitySpawnPacket::PACKET_ID, &spawn_payload).await?;
+
+            ctx.known_players.insert(uuid);
+        }
+        PlayerEvent::Move { uuid, entity_id, position } => {
+            if !ctx.known_players.contains(&uuid) {
+                return Ok(());
+            }
+
+            // EntityTeleport
+            let mut teleport_payload = BytesMut::new();
+            let teleport_packet = EntityTeleportPacket {
+                entity_id,
+                x: position.x,
+                y: position.y,
+                z: position.z,
+                yaw: (position.yaw * 256.0 / 360.0) as i8,
+                pitch: (position.pitch * 256.0 / 360.0) as i8,
+                on_ground: position.on_ground,
+            };
+            teleport_packet.encode(&mut teleport_payload)?;
+            send_payload(socket, ctx, EntityTeleportPacket::PACKET_ID, &teleport_payload).await?;
+
+            // EntityHeadRotation
+            let mut head_payload = BytesMut::new();
+            let head_packet = EntityHeadRotationPacket {
+                entity_id,
+                head_yaw: (position.yaw * 256.0 / 360.0) as i8,
+            };
+            head_packet.encode(&mut head_payload)?;
+            send_payload(socket, ctx, EntityHeadRotationPacket::PACKET_ID, &head_payload).await?;
+        }
+        PlayerEvent::Leave { uuid, entity_id } => {
+            if !ctx.known_players.contains(&uuid) {
+                return Ok(());
+            }
+
+            // EntityDestroy
+            let mut destroy_payload = BytesMut::new();
+            let destroy_packet = EntityDestroyPacket {
+                entity_ids: vec![entity_id],
+            };
+            destroy_packet.encode(&mut destroy_payload)?;
+            send_payload(socket, ctx, EntityDestroyPacket::PACKET_ID, &destroy_payload).await?;
+
+            // PlayerInfoRemove
+            let mut remove_payload = BytesMut::new();
+            let remove_packet = PlayerInfoRemovePacket {
+                uuids: vec![uuid],
+            };
+            remove_packet.encode(&mut remove_payload)?;
+            send_payload(socket, ctx, PlayerInfoRemovePacket::PACKET_ID, &remove_payload).await?;
+
+            ctx.known_players.remove(&uuid);
+        }
+    }
+
+    Ok(())
+}
+
 /// Sendet ein Paket-Payload [id: VarInt][data] als Frame (mit optionaler Kompression und Verschlüsselung).
 async fn send_payload(
     socket: &mut tokio::net::TcpStream,
@@ -499,7 +761,6 @@ async fn send_payload(
         encoder.write_all(&inner)?;
         let compressed = encoder.finish()?;
         // Minecraft komprimiertes Frame: [length: VarInt][uncompressed_len: VarInt][compressed_data]
-        // length = varint_size(uncompressed_len) + compressed.len()
         let uncompressed_len_varint_size = codec::varint_size(inner.len() as i32);
         let total_frame_body_len = uncompressed_len_varint_size + compressed.len();
         let mut frame = BytesMut::new();
@@ -565,14 +826,11 @@ async fn try_read_frame(
 
                 // Dekomprimieren wenn das Frame komprimiert ist
                 let mut decompressed = if ctx.compression.enabled {
-                    // Komprimiertes Frame: [length][uncompressed_len: VarInt][compressed_data]
                     let mut d = &frame_data[..];
                     let data_len = codec::read_varint(&mut d)? as usize;
                     if data_len == 0 {
-                        // Unkomprimiertes Paket innerhalb des komprimierten Frames
                         frame_data
                     } else {
-                        // Komprimiert: Dekomprimiere dann [id][payload] lesen
                         use std::io::Read;
                         let mut decoder = flate2::read::ZlibDecoder::new(&frame_data[..]);
                         let mut decompressed_vec: Vec<u8> = Vec::new();

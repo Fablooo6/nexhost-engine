@@ -14,9 +14,11 @@ pub mod storage;
 pub mod world;
 
 use crate::authentication::Authenticator;
+use crate::network::events::{create_event_channel, EventSender};
 use crate::player::PlayerManager;
 use crate::storage::StorageManager;
 use crate::world::WorldManager;
+use std::sync::Arc;
 use tracing::info;
 
 /// Engine configuration.
@@ -63,6 +65,7 @@ pub struct EngineManager {
     player_manager: std::sync::Mutex<PlayerManager>,
     world_manager: parking_lot::Mutex<WorldManager>,
     storage: parking_lot::Mutex<StorageManager>,
+    event_tx: Arc<EventSender>,
 }
 
 impl EngineManager {
@@ -70,6 +73,7 @@ impl EngineManager {
         info!("Initializing NexHost Engine (protocol {})", config.protocol_version);
         let world_manager = WorldManager::new(config.view_distance);
         let storage = StorageManager::new(&config.world_path);
+        let (event_tx, _) = create_event_channel();
         Self {
             status: parking_lot::Mutex::new(EngineStatus {
                 running: false,
@@ -83,6 +87,7 @@ impl EngineManager {
             player_manager: std::sync::Mutex::new(PlayerManager::new()),
             world_manager: parking_lot::Mutex::new(world_manager),
             storage: parking_lot::Mutex::new(storage),
+            event_tx: Arc::new(event_tx),
         }
     }
 
@@ -116,6 +121,10 @@ impl EngineManager {
 
     pub fn storage(&self) -> parking_lot::MutexGuard<'_, StorageManager> {
         self.storage.lock()
+    }
+
+    pub fn event_tx(&self) -> Arc<EventSender> {
+        self.event_tx.clone()
     }
 }
 

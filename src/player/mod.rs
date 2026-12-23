@@ -116,6 +116,19 @@ impl PlayerManager {
     pub fn iter(&self) -> std::collections::hash_map::Iter<'_, Uuid, Player> {
         self.players.iter()
     }
+
+    pub fn update_position(&mut self, uuid: &Uuid, position: Position) -> bool {
+        if let Some(player) = self.players.get_mut(uuid) {
+            player.position = position;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn get_all_players(&self) -> Vec<Player> {
+        self.players.values().cloned().collect()
+    }
 }
 
 #[cfg(test)]
@@ -161,5 +174,34 @@ mod tests {
         assert!(removed.is_some());
         assert_eq!(manager.player_count(), 0);
         assert!(manager.get_player(&uuid).is_none());
+    }
+
+    #[test]
+    fn test_update_position() {
+        let mut manager = PlayerManager::new();
+        let player = manager.add_player("Test".to_string()).unwrap();
+        let uuid = player.uuid;
+
+        let new_pos = Position {
+            x: 100.0,
+            y: 70.0,
+            z: 200.0,
+            yaw: 90.0,
+            pitch: 0.0,
+            on_ground: true,
+        };
+        assert!(manager.update_position(&uuid, new_pos));
+        let p = manager.get_player(&uuid).unwrap();
+        assert_eq!(p.position.x, 100.0);
+        assert_eq!(p.position.yaw, 90.0);
+    }
+
+    #[test]
+    fn test_get_all_players() {
+        let mut manager = PlayerManager::new();
+        manager.add_player("Player1".to_string()).unwrap();
+        manager.add_player("Player2".to_string()).unwrap();
+        let players = manager.get_all_players();
+        assert_eq!(players.len(), 2);
     }
 }

@@ -828,6 +828,260 @@ impl PlayerPositionAndRotationPacket {
     }
 }
 
+/// Player Info Update packet (0x3A, S→C, Play).
+/// Adds/updates player in tab list. Must be sent before Spawn Player.
+#[derive(Debug, Clone)]
+pub struct PlayerInfoUpdatePacket {
+    pub action: u8,
+    pub entries: Vec<PlayerInfoEntry>,
+}
+
+#[derive(Debug, Clone)]
+pub struct PlayerInfoEntry {
+    pub uuid: uuid::Uuid,
+    pub profile: Option<GameProfile>,
+    pub gamemode: Option<i32>,
+    pub listed: Option<bool>,
+    pub latency: Option<i32>,
+    pub display_name: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct GameProfile {
+    pub name: String,
+    pub properties: Vec<Property>,
+}
+
+impl PlayerInfoUpdatePacket {
+    pub const PACKET_ID: i32 = 0x3A;
+    pub const STATE: ConnectionState = ConnectionState::Play;
+
+    pub fn encode(&self, buf: &mut BytesMut) -> Result<()> {
+        buf.put_u8(self.action);
+        crate::protocol::codec::write_varint(buf, self.entries.len() as i32);
+        for entry in &self.entries {
+            buf.extend_from_slice(entry.uuid.as_bytes());
+            if self.action & 0x01 != 0 {
+                // add_player: include profile
+                if let Some(profile) = &entry.profile {
+                    crate::protocol::codec::write_prefixed_string(buf, &profile.name);
+                    crate::protocol::codec::write_varint(buf, profile.properties.len() as i32);
+                    for prop in &profile.properties {
+                        crate::protocol::codec::write_prefixed_string(buf, &prop.name);
+                        crate::protocol::codec::write_prefixed_string(buf, &prop.value);
+                        buf.put_u8(if prop.is_signed { 1 } else { 0 });
+                        if prop.is_signed {
+                            if let Some(sig) = &prop.signature {
+                                crate::protocol::codec::write_prefixed_string(buf, sig);
+                            }
+                        }
+                    }
+                } else {
+                    crate::protocol::codec::write_prefixed_string(buf, "");
+                    crate::protocol::codec::write_varint(buf, 0);
+                }
+            }
+            if self.action & 0x02 != 0 {
+                // update_gamemode
+                if let Some(gm) = entry.gamemode {
+                    crate::protocol::codec::write_varint(buf, gm);
+                }
+            }
+            if self.action & 0x04 != 0 {
+                // update_listed
+                if let Some(listed) = entry.listed {
+                    buf.put_u8(if listed { 1 } else { 0 });
+                }
+            }
+            if self.action & 0x08 != 0 {
+                // update_latency
+                if let Some(latency) = entry.latency {
+                    crate::protocol::codec::write_varint(buf, latency);
+                }
+            }
+            if self.action & 0x10 != 0 {
+                // update_display_name
+                if let Some(name) = &entry.display_name {
+                    buf.put_u8(1);
+                    crate::protocol::codec::write_prefixed_string(buf, name);
+                } else {
+                    buf.put_u8(0);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub fn decode(_data: &mut BytesMut) -> Result<Self> {
+        Err(EngineError::Internal("PlayerInfoUpdate decode not implemented".to_string()))
+    }
+}
+
+/// Named Entity Spawn packet (0x03, S→C, Play).
+/// Spawns a player entity in the world.
+#[derive(Debug, Clone)]
+pub struct NamedEntitySpawnPacket {
+    pub entity_id: i32,
+    pub player_uuid: uuid::Uuid,
+    pub x: f64,
+    pub y: f64,
+    pub z: f64,
+    pub yaw: i8,
+    pub pitch: i8,
+}
+
+impl NamedEntitySpawnPacket {
+    pub const PACKET_ID: i32 = 0x03;
+    pub const STATE: ConnectionState = ConnectionState::Play;
+
+    pub fn encode(&self, buf: &mut BytesMut) -> Result<()> {
+        crate::protocol::codec::write_varint(buf, self.entity_id);
+        buf.extend_from_slice(self.player_uuid.as_bytes());
+        buf.put_f64(self.x);
+        buf.put_f64(self.y);
+        buf.put_f64(self.z);
+        buf.put_i8(self.yaw);
+        buf.put_i8(self.pitch);
+        Ok(())
+    }
+
+    pub fn decode(_data: &mut BytesMut) -> Result<Self> {
+        Err(EngineError::Internal("NamedEntitySpawn decode not implemented".to_string()))
+    }
+}
+
+/// Entity Teleport packet (0x68, S→C, Play).
+/// Updates entity position and rotation.
+#[derive(Debug, Clone)]
+pub struct EntityTeleportPacket {
+    pub entity_id: i32,
+    pub x: f64,
+    pub y: f64,
+    pub z: f64,
+    pub yaw: i8,
+    pub pitch: i8,
+    pub on_ground: bool,
+}
+
+impl EntityTeleportPacket {
+    pub const PACKET_ID: i32 = 0x68;
+    pub const STATE: ConnectionState = ConnectionState::Play;
+
+    pub fn encode(&self, buf: &mut BytesMut) -> Result<()> {
+        crate::protocol::codec::write_varint(buf, self.entity_id);
+        buf.put_f64(self.x);
+        buf.put_f64(self.y);
+        buf.put_f64(self.z);
+        buf.put_i8(self.yaw);
+        buf.put_i8(self.pitch);
+        buf.put_u8(if self.on_ground { 1 } else { 0 });
+        Ok(())
+    }
+
+    pub fn decode(_data: &mut BytesMut) -> Result<Self> {
+        Err(EngineError::Internal("EntityTeleport decode not implemented".to_string()))
+    }
+}
+
+/// Entity Head Rotation packet (0x42, S→C, Play).
+/// Updates entity head yaw.
+#[derive(Debug, Clone)]
+pub struct EntityHeadRotationPacket {
+    pub entity_id: i32,
+    pub head_yaw: i8,
+}
+
+impl EntityHeadRotationPacket {
+    pub const PACKET_ID: i32 = 0x42;
+    pub const STATE: ConnectionState = ConnectionState::Play;
+
+    pub fn encode(&self, buf: &mut BytesMut) -> Result<()> {
+        crate::protocol::codec::write_varint(buf, self.entity_id);
+        buf.put_i8(self.head_yaw);
+        Ok(())
+    }
+
+    pub fn decode(_data: &mut BytesMut) -> Result<Self> {
+        Err(EngineError::Internal("EntityHeadRotation decode not implemented".to_string()))
+    }
+}
+
+/// Entity Destroy packet (0x3E, S→C, Play).
+/// Removes entities from client view.
+#[derive(Debug, Clone)]
+pub struct EntityDestroyPacket {
+    pub entity_ids: Vec<i32>,
+}
+
+impl EntityDestroyPacket {
+    pub const PACKET_ID: i32 = 0x3E;
+    pub const STATE: ConnectionState = ConnectionState::Play;
+
+    pub fn encode(&self, buf: &mut BytesMut) -> Result<()> {
+        crate::protocol::codec::write_varint(buf, self.entity_ids.len() as i32);
+        for id in &self.entity_ids {
+            crate::protocol::codec::write_varint(buf, *id);
+        }
+        Ok(())
+    }
+
+    pub fn decode(_data: &mut BytesMut) -> Result<Self> {
+        Err(EngineError::Internal("EntityDestroy decode not implemented".to_string()))
+    }
+}
+
+/// Player Info Remove packet (0x39, S→C, Play).
+/// Removes players from tab list.
+#[derive(Debug, Clone)]
+pub struct PlayerInfoRemovePacket {
+    pub uuids: Vec<uuid::Uuid>,
+}
+
+impl PlayerInfoRemovePacket {
+    pub const PACKET_ID: i32 = 0x39;
+    pub const STATE: ConnectionState = ConnectionState::Play;
+
+    pub fn encode(&self, buf: &mut BytesMut) -> Result<()> {
+        crate::protocol::codec::write_varint(buf, self.uuids.len() as i32);
+        for uuid in &self.uuids {
+            buf.extend_from_slice(uuid.as_bytes());
+        }
+        Ok(())
+    }
+
+    pub fn decode(_data: &mut BytesMut) -> Result<Self> {
+        Err(EngineError::Internal("PlayerInfoRemove decode not implemented".to_string()))
+    }
+}
+
+/// Player Rotation packet (0x16, C→S, Play).
+/// Client sends rotation only.
+#[derive(Debug, Clone)]
+pub struct PlayerRotationPacket {
+    pub yaw: f32,
+    pub pitch: f32,
+    pub on_ground: bool,
+}
+
+impl PlayerRotationPacket {
+    pub const PACKET_ID: i32 = 0x16;
+    pub const STATE: ConnectionState = ConnectionState::Play;
+
+    pub fn encode(&self, buf: &mut BytesMut) -> Result<()> {
+        buf.put_f32(self.yaw);
+        buf.put_f32(self.pitch);
+        buf.put_u8(if self.on_ground { 1 } else { 0 });
+        Ok(())
+    }
+
+    pub fn decode(data: &mut BytesMut) -> Result<Self> {
+        let yaw = data.get_f32();
+        let pitch = data.get_f32();
+        let on_ground = data.get_u8() != 0;
+        Ok(Self { yaw, pitch, on_ground })
+    }
+}
+
 /// Decoded packet wrapper for the protocol state machine.
 #[derive(Debug, Clone)]
 pub enum DecodedPacket {
@@ -847,10 +1101,17 @@ pub enum DecodedPacket {
     JoinGame(JoinGamePacket),
     MapChunk(MapChunkPacket),
     PlayerPositionAndLook(PlayerPositionAndLookPacket),
+    PlayerInfoUpdate(PlayerInfoUpdatePacket),
+    NamedEntitySpawn(NamedEntitySpawnPacket),
+    EntityTeleport(EntityTeleportPacket),
+    EntityHeadRotation(EntityHeadRotationPacket),
+    EntityDestroy(EntityDestroyPacket),
+    PlayerInfoRemove(PlayerInfoRemovePacket),
     // Play packets (C→S)
     TeleportConfirm(TeleportConfirmPacket),
     PlayerPosition(PlayerPositionPacket),
     PlayerPositionAndRotation(PlayerPositionAndRotationPacket),
+    PlayerRotation(PlayerRotationPacket),
     // Configuration packets (C→S)
     FinishConfiguration(FinishConfigurationPacket),
 }
@@ -881,9 +1142,16 @@ impl DecodedPacket {
             DecodedPacket::JoinGame(_) => JoinGamePacket::PACKET_ID,
             DecodedPacket::MapChunk(_) => MapChunkPacket::PACKET_ID,
             DecodedPacket::PlayerPositionAndLook(_) => PlayerPositionAndLookPacket::PACKET_ID,
+            DecodedPacket::PlayerInfoUpdate(_) => PlayerInfoUpdatePacket::PACKET_ID,
+            DecodedPacket::NamedEntitySpawn(_) => NamedEntitySpawnPacket::PACKET_ID,
+            DecodedPacket::EntityTeleport(_) => EntityTeleportPacket::PACKET_ID,
+            DecodedPacket::EntityHeadRotation(_) => EntityHeadRotationPacket::PACKET_ID,
+            DecodedPacket::EntityDestroy(_) => EntityDestroyPacket::PACKET_ID,
+            DecodedPacket::PlayerInfoRemove(_) => PlayerInfoRemovePacket::PACKET_ID,
             DecodedPacket::TeleportConfirm(_) => TeleportConfirmPacket::PACKET_ID,
             DecodedPacket::PlayerPosition(_) => PlayerPositionPacket::PACKET_ID,
             DecodedPacket::PlayerPositionAndRotation(_) => PlayerPositionAndRotationPacket::PACKET_ID,
+            DecodedPacket::PlayerRotation(_) => PlayerRotationPacket::PACKET_ID,
             DecodedPacket::FinishConfiguration(_) => FinishConfigurationPacket::PACKET_ID,
         }
     }
