@@ -43,6 +43,7 @@ struct ConnectionCtx {
     sent_chunks: std::collections::HashSet<(i32, i32)>,
     known_players: HashSet<Uuid>,
     own_uuid: Option<Uuid>,
+    own_username: Option<String>,
     own_entity_id: Option<i32>,
 }
 
@@ -64,6 +65,7 @@ impl ConnectionCtx {
             sent_chunks: Default::default(),
             known_players: HashSet::new(),
             own_uuid: None,
+            own_username: None,
             own_entity_id: None,
         }
     }
@@ -130,13 +132,7 @@ async fn handle_connection(
             frame = try_read_frame(&mut pending, &mut socket, &mut read_buf, &mut ctx) => {
                 let frame = match frame {
                     Ok(Some(f)) => f,
-                    Ok(None) => {
-                        if ctx.protocol_state == ConnectionState::Play {
-                            keep_alive_id += 1;
-                            send_payload(&mut socket, &mut ctx, 0x23, &keep_alive_id.to_be_bytes()).await?;
-                        }
-                        continue;
-                    }
+                    Ok(None) => break,
                     Err(EngineError::ConnectionClosed) => break,
                     Err(e) => {
                         warn!("Read error: {}", e);
@@ -225,7 +221,7 @@ async fn handle_connection(
                     };
                     if let (Some(uuid), Some(username), Some(entity_id)) = (
                         ctx.own_uuid,
-                        ctx.username.take(),
+                        ctx.own_username.clone(),
                         ctx.own_entity_id,
                     ) {
                         let _ = engine.event_tx().send_join(uuid, username, entity_id, position);
@@ -375,6 +371,7 @@ async fn handle_packet(
                     };
                     ctx.uuid = Some(player_uuid.to_string());
                     ctx.own_uuid = Some(player_uuid);
+                    ctx.own_username = Some(player_username.clone());
                     ctx.own_entity_id = Some(player_entity_id);
 
                     info!(
@@ -597,7 +594,7 @@ async fn send_existing_players(
         // PlayerInfoUpdate: add_player (action = 0x01)
         let mut info_payload = BytesMut::new();
         let info_packet = PlayerInfoUpdatePacket {
-            action: 0x01,
+            action: 0x09,
             entries: vec![PlayerInfoEntry {
                 uuid: player.uuid,
                 profile: Some(GameProfile {
@@ -655,7 +652,7 @@ async fn handle_player_event(
             // PlayerInfoUpdate: add_player
             let mut info_payload = BytesMut::new();
             let info_packet = PlayerInfoUpdatePacket {
-                action: 0x01,
+                action: 0x09,
                 entries: vec![PlayerInfoEntry {
                     uuid,
                     profile: Some(GameProfile {

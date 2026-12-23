@@ -10,38 +10,24 @@ const client = minecraft.createClient({
   auth: 'offline'
 });
 
-let teleportConfirmed = false;
 let angle = 0;
 
 client.on('connect', () => {
   console.log('Connected to server');
 });
 
-client.on('spawn', () => {
-  console.log('Spawned in world');
-  // Send teleport_confirm for the initial teleport
-  client.write('teleport_confirm', { teleportId: 0 });
-  teleportConfirmed = true;
-  console.log('Sent teleport_confirm');
-  
-  // Start circle movement
-  setInterval(() => {
-    if (!teleportConfirmed) return;
-    
-    const radius = 3;
-    const centerX = 0.5;
-    const centerZ = 0.5;
-    const y = 64;
-    
-    angle += 0.2; // ~50ms interval, so this gives smooth movement
-    const x = centerX + radius * Math.cos(angle);
-    const z = centerZ + radius * Math.sin(angle);
-    
-    // Send position packet (0x14 - Player Position)
+// minecraft-protocol kennt kein 'spawn'-Ereignis: auf das Positionspaket reagieren
+let timer;
+client.on('position', (p) => {
+  client.write('teleport_confirm', { teleportId: p.teleportId });
+  console.log('Spawned, starte Kreislauf');
+  clearInterval(timer);
+  timer = setInterval(() => {
+    angle += 0.05;
     client.write('position', {
-      x: x,
-      y: y,
-      z: z,
+      x: 0.5 + 3 * Math.cos(angle),
+      y: 64,
+      z: 0.5 + 3 * Math.sin(angle),
       onGround: true
     });
   }, 50);
@@ -64,7 +50,7 @@ client.on('kick_disconnect', (packet) => {
 // Handle incoming packets for debugging
 client.on('packet', (data, meta) => {
   if (meta.name === 'player_info' || meta.name === 'named_entity_spawn' || 
-      meta.name === 'entity_teleport' || meta.name === 'entity_head_look' ||
+      meta.name === 'entity_teleport' || meta.name === 'entity_head_rotation' ||
       meta.name === 'entity_destroy' || meta.name === 'player_remove') {
     console.log(`Received ${meta.name}:`, JSON.stringify(data, null, 2));
   }
