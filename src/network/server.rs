@@ -8,9 +8,9 @@ use crate::player::Position;
 use crate::protocol::codec;
 use crate::protocol::versions::v1_20_1::packets::{
     DecodedPacket, EncryptionRequestPacket, EntityDestroyPacket, EntityHeadRotationPacket,
-    EntityTeleportPacket, GameProfile, HandshakePacket, LoginSuccessPacket,
-    MapChunkPacket, NamedEntitySpawnPacket, PlayerInfoEntry, PlayerInfoRemovePacket,
-    PlayerInfoUpdatePacket,
+    EntityTeleportPacket, GameProfile, HandshakePacket, LoginSuccessPacket, MapChunkPacket,
+    NamedEntitySpawnPacket, PlayerInfoEntry, PlayerInfoRemovePacket, PlayerInfoUpdatePacket,
+    SystemChatPacket,
 };
 use crate::EngineManager;
 use bytes::{Buf, BytesMut};
@@ -127,7 +127,8 @@ async fn handle_connection(
     // Event receiver (set after login)
     let mut event_rx: Option<tokio::sync::broadcast::Receiver<PlayerEvent>> = None;
 
-    loop {
+    let loop_result: Result<()> = async {
+        loop {
         tokio::select! {
             frame = try_read_frame(&mut pending, &mut socket, &mut read_buf, &mut ctx) => {
                 let frame = match frame {
@@ -224,7 +225,9 @@ async fn handle_connection(
                         ctx.own_username.clone(),
                         ctx.own_entity_id,
                     ) {
-                        let _ = engine.event_tx().send_join(uuid, username, entity_id, position);
+                        let _ = engine.event_tx().send_join(uuid, username.clone(), entity_id, position);
+                        // Join-Meldung an alle Spieler (inkl. des beitretenden Spielers)
+                        let _ = engine.event_tx().send_chat(uuid, username, "ist dem Spiel beigetreten.".to_string());
                     }
                 }
 
@@ -250,15 +253,29 @@ async fn handle_connection(
                 }
             }
         };
-    }
+        }
+        Ok(())
+    }.await;
 
-    // Cleanup on disconnect
+    // Cleanup on disconnect - lauft IMMER, auch wenn handle_connection
+    // wegen eines Fehlers mit "?" vorzeitig zuruckkehrt.
+    cleanup_connection(&ctx, &engine);
+
+    loop_result
+}
+
+/// Räumt eine Verbindung auf: Spieler entfernen und Leave-Event senden.
+/// Läuft am Ende jeder Verbindung, unabhängig davon, ob sie sauber oder
+/// durch einen Fehler beendet wurde.
+fn cleanup_connection(ctx: &ConnectionCtx, engine: &EngineManager) {
     if let Some(uuid) = ctx.own_uuid {
         engine.player_manager().remove_player(&uuid);
-        let _ = engine.event_tx().send_leave(uuid, ctx.own_entity_id.unwrap_or(0));
+        let entity_id = ctx.own_entity_id.unwrap_or(0);
+        let _ = engine.event_tx().send_leave(uuid, entity_id);
+        if let Some(username) = ctx.own_username.clone() {
+            let _ = engine.event_tx().send_chat(uuid, username, "hat das Spiel verlassen.".to_string());
+        }
     }
-
-    Ok(())
 }
 
 /// Verarbeitet ein einzelnes Paket basierend auf dem Verbindungszustand.
@@ -467,6 +484,12 @@ async fn handle_packet(
                         }
                     }
                 }
+                DecodedPacket::ChatMessage(chat) => {
+                    // Chat-Nachricht des Spielers an alle (inkl. ihm selbst) als System-Chat
+                    if let (Some(uuid), Some(username)) = (ctx.own_uuid, ctx.own_username.clone()) {
+                        let _ = engine.event_tx().send_chat(uuid, username, chat.message.clone());
+                    }
+                }
                 _ => {}
             }
         }
@@ -636,7 +659,7 @@ async fn handle_player_event(
     ctx: &mut ConnectionCtx,
     event: PlayerEvent,
 ) -> Result<()> {
-    // Ignore events for self
+    // Ignore events for self (außer Chat: der Absender soll seine eigene Nachricht lesen)
     if let Some(own_uuid) = ctx.own_uuid {
         match &event {
             PlayerEvent::Join { uuid, .. } | PlayerEvent::Move { uuid, .. } | PlayerEvent::Leave { uuid, .. } => {
@@ -644,6 +667,7 @@ async fn handle_player_event(
                     return Ok(());
                 }
             }
+            PlayerEvent::Chat { .. } => {}
         }
     }
 
@@ -711,6 +735,15 @@ async fn handle_player_event(
             };
             head_packet.encode(&mut head_payload)?;
             send_payload(socket, ctx, EntityHeadRotationPacket::PACKET_ID, &head_payload).await?;
+        }
+        PlayerEvent::Chat { uuid: _, username, message } => {
+            // System-Chat an diese Verbindung. Das Broadcast-Event erreicht alle Verbindungen,
+            // inklusive des Absenders, sodass jeder (auch er selbst) die Nachricht liest.
+            let content = format!("<{}> {}", username, message);
+            let mut payload = BytesMut::new();
+            let chat = SystemChatPacket { content, is_action_bar: false };
+            chat.encode(&mut payload)?;
+            send_payload(socket, ctx, SystemChatPacket::PACKET_ID, &payload).await?;
         }
         PlayerEvent::Leave { uuid, entity_id } => {
             if !ctx.known_players.contains(&uuid) {
@@ -872,6 +905,8 @@ async fn read_more(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::EngineConfig;
+    use crate::player::Player;
 
     #[test]
     fn test_connection_ctx_new() {
@@ -880,5 +915,30 @@ mod tests {
         assert!(ctx.encryption.is_none());
         assert!(!ctx.compression.enabled);
         assert_eq!(ctx.compression.threshold, COMPRESSION_THRESHOLD);
+    }
+
+    #[test]
+    fn test_cleanup_removes_player_and_sends_leave() {
+        let engine = EngineManager::new(EngineConfig::default());
+        let mut rx = engine.event_tx().subscribe();
+
+        let uuid = {
+            let mut pm = engine.player_manager();
+            let player = pm.add_player("CleanupTest".to_string()).unwrap();
+            player.uuid
+        };
+        assert!(engine.player_manager().get_player(&uuid).is_some());
+
+        let mut ctx = ConnectionCtx::new();
+        ctx.own_uuid = Some(uuid);
+        ctx.own_entity_id = Some(7);
+        ctx.own_username = Some("CleanupTest".to_string());
+
+        cleanup_connection(&ctx, &engine);
+
+        assert!(engine.player_manager().get_player(&uuid).is_none());
+
+        let event = rx.blocking_recv().unwrap();
+        assert!(matches!(event, PlayerEvent::Leave { .. }));
     }
 }

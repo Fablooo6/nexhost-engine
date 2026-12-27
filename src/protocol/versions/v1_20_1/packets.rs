@@ -1082,6 +1082,99 @@ impl PlayerRotationPacket {
     }
 }
 
+/// System Chat packet (S→C, ID 0x64, Play).
+/// protocol.json play.toClient packet_system_chat: content (string), isActionBar (bool).
+#[derive(Debug, Clone)]
+pub struct SystemChatPacket {
+    pub content: String,
+    pub is_action_bar: bool,
+}
+
+impl SystemChatPacket {
+    pub const PACKET_ID: i32 = 0x64;
+    pub const STATE: ConnectionState = ConnectionState::Play;
+
+    pub fn encode(&self, buf: &mut BytesMut) -> Result<()> {
+        crate::protocol::codec::write_prefixed_string(buf, &self.content);
+        buf.put_u8(if self.is_action_bar { 1 } else { 0 });
+        Ok(())
+    }
+
+    pub fn decode(data: &mut BytesMut) -> Result<Self> {
+        let content = crate::protocol::codec::read_prefixed_string(data)?;
+        let is_action_bar = data.get_u8() != 0;
+        Ok(SystemChatPacket { content, is_action_bar })
+    }
+}
+
+/// Chat Message packet (C→S, ID 0x05, Play).
+/// protocol.json play.toServer packet_chat_message: message, timestamp, salt, signature, offset, acknowledged.
+#[derive(Debug, Clone)]
+pub struct ChatMessagePacket {
+    pub message: String,
+    pub timestamp: i64,
+    pub salt: i64,
+    pub signature: Option<Vec<u8>>,
+    pub offset: i32,
+    pub acknowledged: [u8; 3],
+}
+
+impl ChatMessagePacket {
+    pub const PACKET_ID: i32 = 0x05;
+    pub const STATE: ConnectionState = ConnectionState::Play;
+
+    pub fn encode(&self, buf: &mut BytesMut) -> Result<()> {
+        crate::protocol::codec::write_prefixed_string(buf, &self.message);
+        buf.put_i64(self.timestamp);
+        buf.put_i64(self.salt);
+        match &self.signature {
+            Some(sig) => {
+                crate::protocol::codec::write_varint(buf, 1);
+                buf.extend_from_slice(sig);
+            }
+            None => {
+                crate::protocol::codec::write_varint(buf, 0);
+            }
+        }
+        crate::protocol::codec::write_varint(buf, self.offset);
+        buf.extend_from_slice(&self.acknowledged);
+        Ok(())
+    }
+
+    pub fn decode(data: &mut BytesMut) -> Result<Self> {
+        let message = crate::protocol::codec::read_prefixed_string(data)?;
+        let timestamp = data.get_i64();
+        let salt = data.get_i64();
+        let has_signature = crate::protocol::codec::read_varint(data)? != 0;
+        let signature = if has_signature {
+            if data.remaining() < 256 {
+                return Err(crate::error::EngineError::from(
+                    crate::error::ProtocolError::UnexpectedEof,
+                ));
+            }
+            Some(data.copy_to_bytes(256).to_vec())
+        } else {
+            None
+        };
+        let offset = crate::protocol::codec::read_varint(data)?;
+        if data.remaining() < 3 {
+            return Err(crate::error::EngineError::from(
+                crate::error::ProtocolError::UnexpectedEof,
+            ));
+        }
+        let mut acknowledged = [0u8; 3];
+        acknowledged.copy_from_slice(&data.copy_to_bytes(3));
+        Ok(ChatMessagePacket {
+            message,
+            timestamp,
+            salt,
+            signature,
+            offset,
+            acknowledged,
+        })
+    }
+}
+
 /// Decoded packet wrapper for the protocol state machine.
 #[derive(Debug, Clone)]
 pub enum DecodedPacket {
@@ -1101,6 +1194,7 @@ pub enum DecodedPacket {
     JoinGame(JoinGamePacket),
     MapChunk(MapChunkPacket),
     PlayerPositionAndLook(PlayerPositionAndLookPacket),
+    SystemChat(SystemChatPacket),
     PlayerInfoUpdate(PlayerInfoUpdatePacket),
     NamedEntitySpawn(NamedEntitySpawnPacket),
     EntityTeleport(EntityTeleportPacket),
@@ -1111,6 +1205,7 @@ pub enum DecodedPacket {
     TeleportConfirm(TeleportConfirmPacket),
     PlayerPosition(PlayerPositionPacket),
     PlayerPositionAndRotation(PlayerPositionAndRotationPacket),
+    ChatMessage(ChatMessagePacket),
     PlayerRotation(PlayerRotationPacket),
     // Configuration packets (C→S)
     FinishConfiguration(FinishConfigurationPacket),
@@ -1142,15 +1237,18 @@ impl DecodedPacket {
             DecodedPacket::JoinGame(_) => JoinGamePacket::PACKET_ID,
             DecodedPacket::MapChunk(_) => MapChunkPacket::PACKET_ID,
             DecodedPacket::PlayerPositionAndLook(_) => PlayerPositionAndLookPacket::PACKET_ID,
+            DecodedPacket::SystemChat(_) => SystemChatPacket::PACKET_ID,
             DecodedPacket::PlayerInfoUpdate(_) => PlayerInfoUpdatePacket::PACKET_ID,
             DecodedPacket::NamedEntitySpawn(_) => NamedEntitySpawnPacket::PACKET_ID,
             DecodedPacket::EntityTeleport(_) => EntityTeleportPacket::PACKET_ID,
             DecodedPacket::EntityHeadRotation(_) => EntityHeadRotationPacket::PACKET_ID,
             DecodedPacket::EntityDestroy(_) => EntityDestroyPacket::PACKET_ID,
             DecodedPacket::PlayerInfoRemove(_) => PlayerInfoRemovePacket::PACKET_ID,
+            // Play packets (C→S)
             DecodedPacket::TeleportConfirm(_) => TeleportConfirmPacket::PACKET_ID,
             DecodedPacket::PlayerPosition(_) => PlayerPositionPacket::PACKET_ID,
             DecodedPacket::PlayerPositionAndRotation(_) => PlayerPositionAndRotationPacket::PACKET_ID,
+            DecodedPacket::ChatMessage(_) => ChatMessagePacket::PACKET_ID,
             DecodedPacket::PlayerRotation(_) => PlayerRotationPacket::PACKET_ID,
             DecodedPacket::FinishConfiguration(_) => FinishConfigurationPacket::PACKET_ID,
         }

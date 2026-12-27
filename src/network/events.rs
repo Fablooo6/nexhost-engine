@@ -20,6 +20,11 @@ pub enum PlayerEvent {
         uuid: Uuid,
         entity_id: i32,
     },
+    Chat {
+        uuid: Uuid,
+        username: String,
+        message: String,
+    },
 }
 
 pub type EventSender = broadcast::Sender<PlayerEvent>;
@@ -33,6 +38,7 @@ pub trait EventBroadcaster: Send + Sync {
     fn send_join(&self, uuid: Uuid, username: String, entity_id: i32, position: Position) -> Result<(), broadcast::error::SendError<PlayerEvent>>;
     fn send_move(&self, uuid: Uuid, entity_id: i32, position: Position) -> Result<(), broadcast::error::SendError<PlayerEvent>>;
     fn send_leave(&self, uuid: Uuid, entity_id: i32) -> Result<(), broadcast::error::SendError<PlayerEvent>>;
+    fn send_chat(&self, uuid: Uuid, username: String, message: String) -> Result<(), broadcast::error::SendError<PlayerEvent>>;
     fn subscribe(&self) -> EventReceiver;
 }
 
@@ -56,6 +62,10 @@ impl EventBroadcaster for EventSender {
 
     fn send_leave(&self, uuid: Uuid, entity_id: i32) -> Result<(), broadcast::error::SendError<PlayerEvent>> {
         self.send(PlayerEvent::Leave { uuid, entity_id }).map(|_| ())
+    }
+
+    fn send_chat(&self, uuid: Uuid, username: String, message: String) -> Result<(), broadcast::error::SendError<PlayerEvent>> {
+        self.send(PlayerEvent::Chat { uuid, username, message }).map(|_| ())
     }
 
     fn subscribe(&self) -> EventReceiver {
@@ -83,6 +93,10 @@ impl EventBroadcaster for Arc<EventSender> {
 
     fn send_leave(&self, uuid: Uuid, entity_id: i32) -> Result<(), broadcast::error::SendError<PlayerEvent>> {
         self.send(PlayerEvent::Leave { uuid, entity_id }).map(|_| ())
+    }
+
+    fn send_chat(&self, uuid: Uuid, username: String, message: String) -> Result<(), broadcast::error::SendError<PlayerEvent>> {
+        self.send(PlayerEvent::Chat { uuid, username, message }).map(|_| ())
     }
 
     fn subscribe(&self) -> EventReceiver {

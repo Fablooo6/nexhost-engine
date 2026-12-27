@@ -29,6 +29,7 @@ pub fn resolve(
         },
         ConnectionState::Play => match id {
             0x00 => TeleportConfirmPacket::decode(data).ok().map(DecodedPacket::TeleportConfirm),
+            0x05 => ChatMessagePacket::decode(data).ok().map(DecodedPacket::ChatMessage),
             0x14 => PlayerPositionPacket::decode(data).ok().map(DecodedPacket::PlayerPosition),
             0x15 => PlayerPositionAndRotationPacket::decode(data).ok().map(DecodedPacket::PlayerPositionAndRotation),
             0x16 => PlayerRotationPacket::decode(data).ok().map(DecodedPacket::PlayerRotation),
