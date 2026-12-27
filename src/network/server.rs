@@ -615,10 +615,6 @@ async fn send_existing_players(
     };
 
     for player in players {
-        if player.uuid == ctx.own_uuid.unwrap_or(Uuid::nil()) {
-            continue;
-        }
-
         // PlayerInfoUpdate: add_player (action = 0x01)
         let mut info_payload = BytesMut::new();
         let info_packet = PlayerInfoUpdatePacket {
@@ -637,6 +633,11 @@ async fn send_existing_players(
         };
         info_packet.encode(&mut info_payload)?;
         send_payload(socket, ctx, PlayerInfoUpdatePacket::PACKET_ID, &info_payload).await?;
+
+        // Sich selbst nur in die Tab-Liste eintragen, nicht als Entity spawnen
+        if Some(player.uuid) == ctx.own_uuid {
+            continue;
+        }
 
         // NamedEntitySpawn
         let mut spawn_payload = BytesMut::new();
