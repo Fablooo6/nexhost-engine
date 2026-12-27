@@ -264,6 +264,11 @@ async fn handle_connection(
     loop_result
 }
 
+/// System Chat erwartet eine JSON-Textkomponente, keinen reinen Text.
+fn chat_json(username: &str, message: &str) -> String {
+    serde_json::json!({ "text": format!("<{}> {}", username, message) }).to_string()
+}
+
 /// Räumt eine Verbindung auf: Spieler entfernen und Leave-Event senden.
 /// Läuft am Ende jeder Verbindung, unabhängig davon, ob sie sauber oder
 /// durch einen Fehler beendet wurde.
@@ -739,7 +744,7 @@ async fn handle_player_event(
         PlayerEvent::Chat { uuid: _, username, message } => {
             // System-Chat an diese Verbindung. Das Broadcast-Event erreicht alle Verbindungen,
             // inklusive des Absenders, sodass jeder (auch er selbst) die Nachricht liest.
-            let content = format!("<{}> {}", username, message);
+            let content = chat_json(&username, &message);
             let mut payload = BytesMut::new();
             let chat = SystemChatPacket { content, is_action_bar: false };
             chat.encode(&mut payload)?;
@@ -907,6 +912,13 @@ mod tests {
     use super::*;
     use crate::EngineConfig;
     use crate::player::Player;
+
+    #[test]
+    fn test_chat_json_is_valid_component() {
+        let json = chat_json("Alex", r#"sag "hi" \ ok"#);
+        let value: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(value["text"], r#"<Alex> sag "hi" \ ok"#);
+    }
 
     #[test]
     fn test_connection_ctx_new() {
