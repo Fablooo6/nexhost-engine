@@ -1,16 +1,19 @@
 //! Network layer: Tokio TCP server for Minecraft client connections (M2).
 
-use crate::authentication::{AesEncryption, Authenticator, COMPRESSION_THRESHOLD, VerifyToken};
+use crate::authentication::{
+    AesEncryption, Authenticator, COMPRESSION_THRESHOLD, VerifyToken, compute_server_id_hash,
+    fetch_mojang_profile,
+};
 use crate::chunk::ChunkCoord;
 use crate::error::{ConnectionState, EngineError, Result};
 use crate::network::events::{EventBroadcaster, PlayerEvent};
 use crate::player::Position;
 use crate::protocol::codec;
 use crate::protocol::versions::v1_20_1::packets::{
-    DecodedPacket, EncryptionRequestPacket, EntityDestroyPacket, EntityHeadRotationPacket,
-    EntityTeleportPacket, GameProfile, HandshakePacket, LoginSuccessPacket, MapChunkPacket,
-    NamedEntitySpawnPacket, PlayerInfoEntry, PlayerInfoRemovePacket, PlayerInfoUpdatePacket,
-    SystemChatPacket,
+    DecodedPacket, DisconnectPacket, EncryptionRequestPacket, EntityDestroyPacket,
+    EntityHeadRotationPacket, EntityTeleportPacket, GameProfile, HandshakePacket, LoginSuccessPacket,
+    MapChunkPacket, NamedEntitySpawnPacket, PlayerInfoEntry, PlayerInfoRemovePacket,
+    PlayerInfoUpdatePacket, Property, SetEntityMetadataPacket, SystemChatPacket,
 };
 use crate::EngineManager;
 use bytes::{Buf, BytesMut};
@@ -225,7 +228,16 @@ async fn handle_connection(
                         ctx.own_username.clone(),
                         ctx.own_entity_id,
                     ) {
-                        let _ = engine.event_tx().send_join(uuid, username.clone(), entity_id, position);
+                        // Skin-Properties des beitretenden Spielers fuer das Join-Event holen.
+                        let join_properties = {
+                            let pm = engine.player_manager();
+                            pm.get_player(&uuid)
+                                .map(|p| p.properties.clone())
+                                .unwrap_or_default()
+                        };
+                        let _ = engine
+                            .event_tx()
+                            .send_join(uuid, username.clone(), entity_id, position, join_properties);
                         // Join-Meldung an alle Spieler (inkl. des beitretenden Spielers)
                         let _ = engine.event_tx().send_chat(uuid, username, "ist dem Spiel beigetreten.".to_string());
                     }
@@ -382,15 +394,75 @@ async fn handle_packet(
                     // AES-Verschlüsselung aktivieren
                     ctx.encryption = Some(AesEncryption::new(&shared_secret));
 
+                    // Server-ID Hash bilden: SHA1(server_id || shared_secret || oeffentlicher Schlüssel DER),
+                    // ausgegeben im Minecraft-Format (signierte Hex-Zahl, Zweierkomplement).
+                    // server_id muss exakt der aus dem EncryptionRequest sein (hier: leere Zeichenkette).
+                    let server_id = "";
+                    let public_key_der = {
+                        let auth_guard = engine.authenticator();
+                        let auth = auth_guard.as_ref().unwrap();
+                        auth.public_key_der()
+                    };
+                    let server_id_hash =
+                        compute_server_id_hash(server_id, &shared_secret, &public_key_der);
+
+                    // Mojang Session-Server abfragen (ausser bei localhost/offline).
+                    let username = ctx.username.take().unwrap_or_else(|| "Unknown".to_string());
+                    let peer_ip = socket.peer_addr()?.ip();
+                    let is_localhost = peer_ip.is_loopback();
+
+                    let (mojang_uuid, mojang_name, player_properties) =
+                        if is_localhost {
+                            // Verbindungen von 127.0.0.1 duerfen offline joinen (Testbot).
+                            (Uuid::new_v4(), username.clone(), Vec::new())
+                        } else {
+                            match fetch_mojang_profile(&username, &server_id_hash).await {
+                                Ok(profile) => {
+                                    let uuid = Uuid::parse_str(&profile.id)
+                                        .unwrap_or_else(|_| Uuid::new_v4());
+                                    let props: Vec<Property> = profile
+                                        .properties
+                                        .into_iter()
+                                        .map(|p| Property {
+                                            name: p.name,
+                                            value: p.value,
+                                            is_signed: p.signature.is_some(),
+                                            signature: p.signature,
+                                        })
+                                        .collect();
+                                    (uuid, profile.name, props)
+                                }
+                                Err(e) => {
+                                    let reason = format!(
+                                        "Authentifizierung fehlgeschlagen: {}",
+                                        e
+                                    );
+                                    let mut payload = BytesMut::new();
+                                    let kick = DisconnectPacket { reason };
+                                    kick.encode(&mut payload)?;
+                                    let _ = send_payload(
+                                        socket,
+                                        ctx,
+                                        DisconnectPacket::PACKET_ID_LOGIN,
+                                        &payload,
+                                    )
+                                    .await;
+                                    return Err(e);
+                                }
+                            }
+                        };
+
                     // Spieler-Session anlegen (Guard vor await freigeben)
-                    let (player_uuid, player_username, player_entity_id) = {
-                        let username = ctx.username.take().unwrap_or_else(|| "Unknown".to_string());
+                    let (player_uuid, player_entity_id) = {
                         let mut player_mgr = engine.player_manager();
-                        let mut player = player_mgr.add_player(username.clone())?;
+                        let mut player = player_mgr.add_player(mojang_name.clone())?;
                         player.set_authenticated();
                         player.set_encrypted();
-                        (player.uuid, player.username.clone(), player.entity_id)
+                        player.set_uuid(mojang_uuid);
+                        player.set_properties(player_properties.clone());
+                        (player.uuid, player.entity_id)
                     };
+                    let player_username = mojang_name;
                     ctx.uuid = Some(player_uuid.to_string());
                     ctx.own_uuid = Some(player_uuid);
                     ctx.own_username = Some(player_username.clone());
@@ -401,12 +473,12 @@ async fn handle_packet(
                         player_username, player_uuid, player_entity_id
                     );
 
-                    // Login Success senden (S→C)
+                    // Login Success senden (S→C) mit Skin-Properties
                     let mut success_payload = BytesMut::new();
-                    let success = crate::protocol::versions::v1_20_1::packets::LoginSuccessPacket {
+                    let success = LoginSuccessPacket {
                         uuid: player_uuid,
                         username: player_username,
-                        properties: Vec::new(),
+                        properties: player_properties,
                     };
                     success.encode(&mut success_payload)?;
                     send_payload(
@@ -623,7 +695,7 @@ async fn send_existing_players(
                 uuid: player.uuid,
                 profile: Some(GameProfile {
                     name: player.username.clone(),
-                    properties: Vec::new(),
+                    properties: player.properties.clone(),
                 }),
                 gamemode: Some(player.gamemode as i32),
                 listed: Some(true),
@@ -653,6 +725,12 @@ async fn send_existing_players(
         spawn_packet.encode(&mut spawn_payload)?;
         send_payload(socket, ctx, NamedEntitySpawnPacket::PACKET_ID, &spawn_payload).await?;
 
+        // Entity Metadaten (Index 17, Byte 0x7F) damit andere die zweite Skin-Schicht sehen
+        let mut meta_payload = BytesMut::new();
+        SetEntityMetadataPacket::with_byte(player.entity_id, 17, 0x7F)
+            .encode(&mut meta_payload)?;
+        send_payload(socket, ctx, SetEntityMetadataPacket::PACKET_ID, &meta_payload).await?;
+
         ctx.known_players.insert(player.uuid);
     }
 
@@ -678,7 +756,7 @@ async fn handle_player_event(
     }
 
     match event {
-        PlayerEvent::Join { uuid, username, entity_id, position } => {
+        PlayerEvent::Join { uuid, username, entity_id, position, .. } => {
             // PlayerInfoUpdate: add_player
             let mut info_payload = BytesMut::new();
             let info_packet = PlayerInfoUpdatePacket {
@@ -711,6 +789,12 @@ async fn handle_player_event(
             };
             spawn_packet.encode(&mut spawn_payload)?;
             send_payload(socket, ctx, NamedEntitySpawnPacket::PACKET_ID, &spawn_payload).await?;
+
+            // Entity Metadaten (Index 17, Byte 0x7F) fuer die zweite Skin-Schicht
+            let mut meta_payload = BytesMut::new();
+            SetEntityMetadataPacket::with_byte(entity_id, 17, 0x7F)
+                .encode(&mut meta_payload)?;
+            send_payload(socket, ctx, SetEntityMetadataPacket::PACKET_ID, &meta_payload).await?;
 
             ctx.known_players.insert(uuid);
         }

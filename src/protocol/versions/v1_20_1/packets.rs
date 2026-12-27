@@ -917,6 +917,80 @@ impl PlayerInfoUpdatePacket {
     }
 }
 
+/// Set Entity Metadata packet (0x52, S->C, Play).
+/// Aktualisiert die Metadaten-Eintraege einer Entitaet (z. B. Spieler-Flags).
+#[derive(Debug, Clone)]
+pub struct SetEntityMetadataPacket {
+    pub entity_id: i32,
+    pub metadata: Vec<EntityMetadataEntry>,
+}
+
+/// Ein einzelner Metadaten-Eintrag (Index, Typ, Wert).
+#[derive(Debug, Clone)]
+pub struct EntityMetadataEntry {
+    pub index: i32,
+    pub metadata_type: i32, // 0 = Byte, 1 = VarInt, ...
+    pub value: EntityMetadataValue,
+}
+
+#[derive(Debug, Clone)]
+pub enum EntityMetadataValue {
+    Byte(u8),
+}
+
+impl SetEntityMetadataPacket {
+    pub const PACKET_ID: i32 = 0x52;
+    pub const STATE: ConnectionState = ConnectionState::Play;
+
+    /// Erzeugt ein Paket mit einem einzigen Byte-Eintrag.
+    pub fn with_byte(entity_id: i32, index: i32, value: u8) -> Self {
+        Self {
+            entity_id,
+            metadata: vec![EntityMetadataEntry {
+                index,
+                metadata_type: 0,
+                value: EntityMetadataValue::Byte(value),
+            }],
+        }
+    }
+
+    pub fn encode(&self, buf: &mut BytesMut) -> Result<()> {
+        crate::protocol::codec::write_varint(buf, self.entity_id);
+        for entry in &self.metadata {
+            crate::protocol::codec::write_varint(buf, entry.index);
+            crate::protocol::codec::write_varint(buf, entry.metadata_type);
+            match &entry.value {
+                EntityMetadataValue::Byte(v) => buf.put_u8(*v),
+            }
+        }
+        // Terminator: Index 0xFF (kein Typ/Wert danach).
+        crate::protocol::codec::write_varint(buf, 0xFF);
+        Ok(())
+    }
+
+    pub fn decode(_data: &mut BytesMut) -> Result<Self> {
+        Err(EngineError::Internal("SetEntityMetadata decode not implemented".to_string()))
+    }
+}
+
+/// Disconnect / Kick packet (Login S->C 0x00, Play S->C 0x1a).
+#[derive(Debug, Clone)]
+pub struct DisconnectPacket {
+    pub reason: String,
+}
+
+impl DisconnectPacket {
+    pub const PACKET_ID_LOGIN: i32 = 0x00;
+    pub const PACKET_ID_PLAY: i32 = 0x1a;
+    pub const STATE_LOGIN: ConnectionState = ConnectionState::Login;
+    pub const STATE_PLAY: ConnectionState = ConnectionState::Play;
+
+    pub fn encode(&self, buf: &mut BytesMut) -> Result<()> {
+        crate::protocol::codec::write_prefixed_string(buf, &self.reason);
+        Ok(())
+    }
+}
+
 /// Named Entity Spawn packet (0x03, S→C, Play).
 /// Spawns a player entity in the world.
 #[derive(Debug, Clone)]

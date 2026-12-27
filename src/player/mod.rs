@@ -2,6 +2,7 @@
 //! Spieler-Session, Auth-Status, Spielmodus, Position.
 
 use crate::error::Result;
+use crate::protocol::versions::v1_20_1::packets::Property;
 use std::collections::HashMap;
 use uuid::Uuid;
 
@@ -49,6 +50,7 @@ pub struct Player {
     pub position: Position,
     pub authenticated: bool,
     pub encrypted: bool,
+    pub properties: Vec<Property>,
 }
 
 impl Player {
@@ -61,6 +63,7 @@ impl Player {
             position: Position::default(),
             authenticated: false,
             encrypted: false,
+            properties: Vec::new(),
         }
     }
 
@@ -70,6 +73,14 @@ impl Player {
 
     pub fn set_encrypted(&mut self) {
         self.encrypted = true;
+    }
+
+    pub fn set_uuid(&mut self, uuid: Uuid) {
+        self.uuid = uuid;
+    }
+
+    pub fn set_properties(&mut self, properties: Vec<Property>) {
+        self.properties = properties;
     }
 }
 

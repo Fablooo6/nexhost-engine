@@ -1,4 +1,5 @@
 use crate::player::Position;
+use crate::protocol::versions::v1_20_1::packets::Property;
 use std::sync::Arc;
 use tokio::sync::broadcast;
 use uuid::Uuid;
@@ -10,6 +11,7 @@ pub enum PlayerEvent {
         username: String,
         entity_id: i32,
         position: Position,
+        properties: Vec<Property>,
     },
     Move {
         uuid: Uuid,
@@ -35,7 +37,7 @@ pub fn create_event_channel() -> (EventSender, EventReceiver) {
 }
 
 pub trait EventBroadcaster: Send + Sync {
-    fn send_join(&self, uuid: Uuid, username: String, entity_id: i32, position: Position) -> Result<(), broadcast::error::SendError<PlayerEvent>>;
+    fn send_join(&self, uuid: Uuid, username: String, entity_id: i32, position: Position, properties: Vec<Property>) -> Result<(), broadcast::error::SendError<PlayerEvent>>;
     fn send_move(&self, uuid: Uuid, entity_id: i32, position: Position) -> Result<(), broadcast::error::SendError<PlayerEvent>>;
     fn send_leave(&self, uuid: Uuid, entity_id: i32) -> Result<(), broadcast::error::SendError<PlayerEvent>>;
     fn send_chat(&self, uuid: Uuid, username: String, message: String) -> Result<(), broadcast::error::SendError<PlayerEvent>>;
@@ -43,12 +45,13 @@ pub trait EventBroadcaster: Send + Sync {
 }
 
 impl EventBroadcaster for EventSender {
-    fn send_join(&self, uuid: Uuid, username: String, entity_id: i32, position: Position) -> Result<(), broadcast::error::SendError<PlayerEvent>> {
+    fn send_join(&self, uuid: Uuid, username: String, entity_id: i32, position: Position, properties: Vec<Property>) -> Result<(), broadcast::error::SendError<PlayerEvent>> {
         self.send(PlayerEvent::Join {
             uuid,
             username,
             entity_id,
             position,
+            properties,
         }).map(|_| ())
     }
 
@@ -74,12 +77,13 @@ impl EventBroadcaster for EventSender {
 }
 
 impl EventBroadcaster for Arc<EventSender> {
-    fn send_join(&self, uuid: Uuid, username: String, entity_id: i32, position: Position) -> Result<(), broadcast::error::SendError<PlayerEvent>> {
+    fn send_join(&self, uuid: Uuid, username: String, entity_id: i32, position: Position, properties: Vec<Property>) -> Result<(), broadcast::error::SendError<PlayerEvent>> {
         self.send(PlayerEvent::Join {
             uuid,
             username,
             entity_id,
             position,
+            properties,
         }).map(|_| ())
     }
 
@@ -115,7 +119,7 @@ mod tests {
         let pos = Position::default();
         let uuid = Uuid::new_v4();
 
-        tx.send_join(uuid, "TestPlayer".to_string(), 1, pos).unwrap();
+        tx.send_join(uuid, "TestPlayer".to_string(), 1, pos, Vec::new()).unwrap();
         let event = rx.blocking_recv().unwrap();
         assert!(matches!(event, PlayerEvent::Join { .. }));
 
@@ -135,7 +139,7 @@ mod tests {
         let pos = Position::default();
         let uuid = Uuid::new_v4();
 
-        tx.send_join(uuid, "Test".to_string(), 1, pos).unwrap();
+        tx.send_join(uuid, "Test".to_string(), 1, pos, Vec::new()).unwrap();
         let _ = rx1.blocking_recv().unwrap();
         let _ = rx2.blocking_recv().unwrap();
     }

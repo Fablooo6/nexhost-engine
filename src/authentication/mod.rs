@@ -8,7 +8,7 @@ use rand_chacha::ChaCha20Rng;
 use rand_core::{Rng, SeedableRng};
 use rsa::{Pkcs1v15Encrypt, PrivateKey as RsaPrivateKey, PublicKey as RsaPublicKey};
 use spki::EncodePublicKey;
-use sha2::{Digest, Sha256};
+use sha1::{Digest, Sha1};
 use tracing::{info, warn};
 
 /// Verifizierungs-Token für die RSA-Verschlüsselung (Minecraft-Standard).
@@ -170,21 +170,108 @@ impl AesCfb8 {
     }
 }
 
-/// HMAC-SHA256 für Server-ID Hashing (Minecraft Auth).
+
+/// Server-ID Hash für die Mojang-Authentifizierung (Minecraft-Format).
+///
+/// Berechnet SHA1(server_id || shared_secret || public_key_der) und gibt das
+/// Ergebnis als signierte Hex-Zahl im Minecraft-Format zurück (Java
+/// BigInteger-Semantik: Betrag als Hex, bei negativem Wert mit "-" praefixiert).
 pub fn compute_server_id_hash(
     server_id: &str,
-    shared_secret: &SharedSecret,
+    shared_secret: &[u8],
     public_key: &[u8],
-) -> Vec<u8> {
-    let mut hasher = Sha256::new();
+) -> String {
+    let mut hasher = Sha1::new();
     hasher.update(server_id.as_bytes());
     hasher.update(shared_secret);
     hasher.update(public_key);
-    hasher.finalize().to_vec()
+    let digest = hasher.finalize(); // 20 Byte
+    to_signed_hex(&digest)
+}
+
+/// Wandelt einen SHA1-Digest (20 Byte, Big-Endian, Vorzeichen-komplement) in
+/// die Minecraft-Server-ID-Hex-Darstellung um (entspricht
+/// `new BigInteger(digest).toString(16)` in Java).
+fn to_signed_hex(digest: &[u8]) -> String {
+    if digest.iter().all(|&b| b == 0) {
+        return "0".to_string();
+    }
+
+    let negative = digest[0] & 0x80 != 0;
+    let magnitude = if negative {
+        // Betrag = Zweierkomplement-Negation der Digest-Bytes.
+        let mut mag: Vec<u8> = digest.iter().map(|b| !b).collect();
+        let mut carry: u16 = 1;
+        for b in mag.iter_mut().rev() {
+            let sum = (*b as u16) + carry;
+            *b = sum as u8;
+            carry = sum >> 8;
+            if carry == 0 {
+                break;
+            }
+        }
+        mag
+    } else {
+        digest.to_vec()
+    };
+
+    let trimmed: Vec<u8> = magnitude.into_iter().skip_while(|&b| b == 0).collect();
+    let hex: String = trimmed.iter().map(|b| format!("{:02x}", b)).collect();
+    if negative {
+        format!("-{}", hex)
+    } else {
+        hex
+    }
 }
 
 /// Zlib-Kompressions-Schwelle (Minecraft-Standard: 256 Bytes).
 pub const COMPRESSION_THRESHOLD: i32 = 256;
+
+/// Antwort des Mojang Session-Servers (hasJoined).
+#[derive(Debug, Clone, serde::Deserialize)]
+pub struct MojangProfile {
+    pub id: String,
+    pub name: String,
+    pub properties: Vec<MojangProperty>,
+}
+
+#[derive(Debug, Clone, serde::Deserialize)]
+pub struct MojangProperty {
+    pub name: String,
+    pub value: String,
+    #[serde(default)]
+    pub signature: Option<String>,
+}
+
+/// Fragt den Mojang Session-Server ab, ob der Spieler mit dem gegebenen
+/// Server-ID-Hash angemeldet ist. Gibt bei HTTP 200 das Profil zurueck.
+pub async fn fetch_mojang_profile(
+    username: &str,
+    server_id_hash: &str,
+) -> Result<MojangProfile> {
+    let url = format!(
+        "https://sessionserver.mojang.com/session/minecraft/hasJoined?username={}&serverId={}",
+        username, server_id_hash
+    );
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(10))
+        .build()
+        .map_err(|e| EngineError::Internal(format!("reqwest client: {}", e)))?;
+
+    let response = client.get(&url).send().await
+        .map_err(|e| EngineError::Internal(format!("session request failed: {}", e)))?;
+
+    if response.status().is_success() {
+        let profile: MojangProfile = response.json().await
+            .map_err(|e| EngineError::Internal(format!("session response parse failed: {}", e)))?;
+        Ok(profile)
+    } else {
+        Err(EngineError::Internal(format!(
+            "session server returned {} for user {}",
+            response.status(), username
+        )))
+    }
+}
 
 #[cfg(test)]
 mod tests {
@@ -264,10 +351,19 @@ mod tests {
 
     #[test]
     fn test_server_id_hash() {
-        let shared_secret = [0u8; 16];
-        let public_key = [1u8; 160];
-        let hash = compute_server_id_hash("", &shared_secret, &public_key);
-        assert!(!hash.is_empty());
-        assert_eq!(hash.len(), 32); // SHA256
+        // Leerer Shared Secret und leerer oeffentlicher Schlüssel -> Hash ist
+        // reines SHA1(server_id). Bekannte Minecraft-Testwerte.
+        let shared_secret: &[u8] = b"";
+        let public_key: &[u8] = b"";
+
+        let notch = compute_server_id_hash("Notch", shared_secret, public_key);
+        assert_eq!(notch, "4ed1f46bbe04bc756bcb17c0c7ce3e4632f06a48");
+
+        let jeb = compute_server_id_hash("jeb_", shared_secret, public_key);
+        assert_eq!(jeb, "-7c9d5b0044c130109a5d7b5fb5c317c02b4e28c1");
+
+        // Leere server_id bleibt deterministisch und nicht-leer.
+        let empty = compute_server_id_hash("", shared_secret, public_key);
+        assert!(!empty.is_empty());
     }
 }
