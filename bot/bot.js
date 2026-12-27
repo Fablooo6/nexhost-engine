@@ -49,10 +49,13 @@ client.on('kick_disconnect', (packet) => {
 
 // Handle incoming packets for debugging
 client.on('packet', (data, meta) => {
-  if (meta.name === 'player_info' || meta.name === 'named_entity_spawn' || 
-      meta.name === 'entity_teleport' || meta.name === 'entity_head_rotation' ||
-      meta.name === 'entity_destroy' || meta.name === 'player_remove') {
+  const interesting = ['player_info', 'named_entity_spawn', 'entity_teleport', 
+    'entity_head_rotation', 'entity_destroy', 'player_remove', 'entity_metadata',
+    'join_game', 'login', 'disconnect', 'kick_disconnect'];
+  if (interesting.includes(meta.name)) {
     console.log(`Received ${meta.name}:`, JSON.stringify(data, null, 2));
+  } else if (meta.name) {
+    console.warn(`Parser: unbekanntes Paket ${meta.name}`);
   }
 });
 

@@ -406,51 +406,66 @@ async fn handle_packet(
                     let server_id_hash =
                         compute_server_id_hash(server_id, &shared_secret, &public_key_der);
 
-                    // Mojang Session-Server abfragen (ausser bei localhost/offline).
+                    // Mojang Session-Server IMMER zuerst abfragen (auch bei Loopback).
+                    // Nur wenn die Prüfung fehlschlaegt UND die Verbindung von
+                    // 127.0.0.1 kommt, darf offline gejoint werden (Testbot).
                     let username = ctx.username.take().unwrap_or_else(|| "Unknown".to_string());
                     let peer_ip = socket.peer_addr()?.ip();
                     let is_localhost = peer_ip.is_loopback();
 
-                    let (mojang_uuid, mojang_name, player_properties) =
-                        if is_localhost {
-                            // Verbindungen von 127.0.0.1 duerfen offline joinen (Testbot).
-                            (Uuid::new_v4(), username.clone(), Vec::new())
-                        } else {
-                            match fetch_mojang_profile(&username, &server_id_hash).await {
-                                Ok(profile) => {
-                                    let uuid = Uuid::parse_str(&profile.id)
-                                        .unwrap_or_else(|_| Uuid::new_v4());
-                                    let props: Vec<Property> = profile
-                                        .properties
-                                        .into_iter()
-                                        .map(|p| Property {
-                                            name: p.name,
-                                            value: p.value,
-                                            is_signed: p.signature.is_some(),
-                                            signature: p.signature,
-                                        })
-                                        .collect();
-                                    (uuid, profile.name, props)
-                                }
-                                Err(e) => {
-                                    let reason = format!(
-                                        "Authentifizierung fehlgeschlagen: {}",
-                                        e
-                                    );
-                                    let mut payload = BytesMut::new();
-                                    let kick = DisconnectPacket { reason };
-                                    kick.encode(&mut payload)?;
-                                    let _ = send_payload(
-                                        socket,
-                                        ctx,
-                                        DisconnectPacket::PACKET_ID_LOGIN,
-                                        &payload,
-                                    )
-                                    .await;
-                                    return Err(e);
-                                }
+                    let (mojang_uuid, mojang_name, player_properties, is_online) =
+                        match fetch_mojang_profile(&username, &server_id_hash).await {
+                            Ok(profile) => {
+                                let uuid = Uuid::parse_str(&profile.id)
+                                    .unwrap_or_else(|_| Uuid::new_v4());
+                                let props: Vec<Property> = profile
+                                    .properties
+                                    .into_iter()
+                                    .map(|p| Property {
+                                        name: p.name,
+                                        value: p.value,
+                                        is_signed: p.signature.is_some(),
+                                        signature: p.signature,
+                                    })
+                                .collect();
+                                info!(
+                                    "Spieler {} online (Mojang), uuid={}, {} properties",
+                                    username, uuid, props.len()
+                                );
+                                (uuid, profile.name, props, true)
+                            }
+                            Err(e) if is_localhost => {
+                                warn!(
+                                    "Mojang-Prüfung fehlgeschlagen für {} (Loopback), erlaube offline-join: {}",
+                                    username, e
+                                );
+                                (Uuid::new_v4(), username.clone(), Vec::new(), false)
+                            }
+                            Err(e) => {
+                                let reason = format!(
+                                    "Authentifizierung fehlgeschlagen: {}",
+                                    e
+                                );
+                                let mut payload = BytesMut::new();
+                                let kick = DisconnectPacket { reason };
+                                kick.encode(&mut payload)?;
+                                let _ = send_payload(
+                                    socket,
+                                    ctx,
+                                    DisconnectPacket::PACKET_ID_LOGIN,
+                                    &payload,
+                                )
+                                .await;
+                                return Err(e);
                             }
                         };
+
+                    if !is_online {
+                        info!(
+                            "Spieler {} offline gejoint, uuid={}, 0 properties",
+                            mojang_name, mojang_uuid
+                        );
+                    }
 
                     // Spieler-Session anlegen (Guard vor await freigeben)
                     let (player_uuid, player_entity_id) = {

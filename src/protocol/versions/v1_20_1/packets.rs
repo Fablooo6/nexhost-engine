@@ -963,8 +963,8 @@ impl SetEntityMetadataPacket {
                 EntityMetadataValue::Byte(v) => buf.put_u8(*v),
             }
         }
-        // Terminator: Index 0xFF (kein Typ/Wert danach).
-        crate::protocol::codec::write_varint(buf, 0xFF);
+        // Terminator: einzelnes Byte 0xFF (kein VarInt!).
+        buf.put_u8(0xFF);
         Ok(())
     }
 
@@ -1475,6 +1475,17 @@ mod tests {
         // update_listed: letztes Byte des Eintrags muss 1 sein (listed = true)
         assert_eq!(buf.last(), Some(&1));
         assert_eq!(buf.len(), 31);
+    }
+
+    #[test]
+    fn test_set_entity_metadata_bytes() {
+        // entity_id 1, Index 17, Typ 0 (Byte), Wert 0x7F, Terminator 0xFF
+        // => 01 11 00 7F FF
+        let packet = SetEntityMetadataPacket::with_byte(1, 17, 0x7F);
+        let mut buf = BytesMut::new();
+        packet.encode(&mut buf).unwrap();
+        assert_eq!(&buf[..], &[0x01, 0x11, 0x00, 0x7F, 0xFF]);
+        assert_eq!(buf.len(), 5);
     }
 }
 
