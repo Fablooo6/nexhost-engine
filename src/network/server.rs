@@ -10,10 +10,11 @@ use crate::network::events::{EventBroadcaster, PlayerEvent};
 use crate::player::Position;
 use crate::protocol::codec;
 use crate::protocol::versions::v1_20_1::packets::{
-    DecodedPacket, DisconnectPacket, EncryptionRequestPacket, EntityDestroyPacket,
-    EntityHeadRotationPacket, EntityTeleportPacket, GameProfile, HandshakePacket, LoginSuccessPacket,
-    MapChunkPacket, NamedEntitySpawnPacket, PlayerInfoEntry, PlayerInfoRemovePacket,
-    PlayerInfoUpdatePacket, Property, SetEntityMetadataPacket, SystemChatPacket,
+    AnimationPacket, DecodedPacket, DisconnectPacket, EncryptionRequestPacket, EntityDestroyPacket,
+    EntityHeadRotationPacket, EntityTeleportPacket, EntityMetadataEntry, EntityMetadataValue,
+    GameProfile, HandshakePacket, LoginSuccessPacket, MapChunkPacket, NamedEntitySpawnPacket,
+    PlayerInfoEntry, PlayerInfoRemovePacket, PlayerInfoUpdatePacket, Property,
+    SetEntityMetadataPacket, SystemChatPacket,
 };
 use crate::EngineManager;
 use bytes::{Buf, BytesMut};
@@ -307,6 +308,11 @@ fn cleanup_connection(ctx: &ConnectionCtx, engine: &EngineManager) {
     }
 }
 
+/// Wandelt einen Winkel in Grad (0..360) in ein Minecraft-Byte (0..255) um.
+fn angle_to_byte(deg: f32) -> u8 {
+    (deg.rem_euclid(360.0) * 256.0 / 360.0) as u8
+}
+
 /// Verarbeitet ein einzelnes Paket basierend auf dem Verbindungszustand.
 async fn handle_packet(
     socket: &mut tokio::net::TcpStream,
@@ -547,15 +553,19 @@ async fn handle_packet(
                         ctx.current_chunk = Some(new_chunk);
                         send_chunks_around(socket, ctx, &engine).await?;
                     }
-                    // Update position and broadcast move
+                    // Update position and broadcast move (bewahre bestehende yaw/pitch auf)
                     if let Some(uuid) = ctx.own_uuid {
-                        let position = Position {
-                            x: pos.x,
-                            y: pos.y,
-                            z: pos.z,
-                            yaw: 0.0,
-                            pitch: 0.0,
-                            on_ground: pos.on_ground,
+                        let position = {
+                            let pm = engine.player_manager();
+                            let p = pm.get_player(&uuid).unwrap();
+                            Position {
+                                x: pos.x,
+                                y: pos.y,
+                                z: pos.z,
+                                yaw: p.position.yaw,
+                                pitch: p.position.pitch,
+                                on_ground: pos.on_ground,
+                            }
                         };
                         engine.player_manager().update_position(&uuid, position);
                         let _ = engine.event_tx().send_move(uuid, ctx.own_entity_id.unwrap_or(0), position);
@@ -597,6 +607,22 @@ async fn handle_packet(
                     // Chat-Nachricht des Spielers an alle (inkl. ihm selbst) als System-Chat
                     if let (Some(uuid), Some(username)) = (ctx.own_uuid, ctx.own_username.clone()) {
                         let _ = engine.event_tx().send_chat(uuid, username, chat.message.clone());
+                    }
+                }
+                DecodedPacket::UseItem(use_item) => {
+                    // Arm-Auslenkung / Schwert-Schwing an alle anderen Spieler melden
+                    if let (Some(uuid), Some(entity_id)) = (ctx.own_uuid, ctx.own_entity_id) {
+                        let _ = engine.event_tx().send_swing_arm(uuid, entity_id, use_item.hand);
+                    }
+                }
+                DecodedPacket::EntityAction(entity_action) => {
+                    // Schleichen / Stehen an alle anderen Spieler melden
+                    if let (Some(uuid), Some(entity_id)) = (ctx.own_uuid, ctx.own_entity_id) {
+                        let sneaking = entity_action.action_id == 0;
+                        if let Some(player) = engine.player_manager().get_player_mut(&uuid) {
+                            player.set_sneaking(sneaking);
+                        }
+                        let _ = engine.event_tx().send_entity_action(uuid, entity_id, entity_action.action_id);
                     }
                 }
                 _ => {}
@@ -751,17 +777,38 @@ async fn send_existing_players(
             x: player.position.x,
             y: player.position.y,
             z: player.position.z,
-            yaw: (player.position.yaw * 256.0 / 360.0) as i8,
-            pitch: (player.position.pitch * 256.0 / 360.0) as i8,
+            yaw: angle_to_byte(player.position.yaw) as i8,
+            pitch: angle_to_byte(player.position.pitch) as i8,
         };
         spawn_packet.encode(&mut spawn_payload)?;
         send_payload(socket, ctx, NamedEntitySpawnPacket::PACKET_ID, &spawn_payload).await?;
 
-        // Entity Metadaten (Index 17, Byte 0x7F) damit andere die zweite Skin-Schicht sehen
+        // Entity Metadaten: Index 17 (zweite Skin-Schicht) + Index 0 (Schleichen-Flag) + Index 6 (Pose)
         let mut meta_payload = BytesMut::new();
         SetEntityMetadataPacket::with_byte(player.entity_id, 17, 0x7F)
             .encode(&mut meta_payload)?;
         send_payload(socket, ctx, SetEntityMetadataPacket::PACKET_ID, &meta_payload).await?;
+
+        let mut meta_payload2 = BytesMut::new();
+        let flags: u8 = if player.sneaking { 0x02 } else { 0x00 };
+        let pose: i32 = if player.sneaking { 5 } else { 0 };
+        let meta_packet = SetEntityMetadataPacket {
+            entity_id: player.entity_id,
+            metadata: vec![
+                EntityMetadataEntry {
+                    index: 0,
+                    metadata_type: 0,
+                    value: EntityMetadataValue::Byte(flags),
+                },
+                EntityMetadataEntry {
+                    index: 6,
+                    metadata_type: 20,
+                    value: EntityMetadataValue::VarInt(pose),
+                },
+            ],
+        };
+        meta_packet.encode(&mut meta_payload2)?;
+        send_payload(socket, ctx, SetEntityMetadataPacket::PACKET_ID, &meta_payload2).await?;
 
         ctx.known_players.insert(player.uuid);
     }
@@ -778,7 +825,8 @@ async fn handle_player_event(
     // Ignore events for self (außer Chat: der Absender soll seine eigene Nachricht lesen)
     if let Some(own_uuid) = ctx.own_uuid {
         match &event {
-            PlayerEvent::Join { uuid, .. } | PlayerEvent::Move { uuid, .. } | PlayerEvent::Leave { uuid, .. } => {
+            PlayerEvent::Join { uuid, .. } | PlayerEvent::Move { uuid, .. } | PlayerEvent::Leave { uuid, .. }
+            | PlayerEvent::SwingArm { uuid, .. } | PlayerEvent::EntityAction { uuid, .. } => {
                 if *uuid == own_uuid {
                     return Ok(());
                 }
@@ -816,17 +864,39 @@ async fn handle_player_event(
                 x: position.x,
                 y: position.y,
                 z: position.z,
-                yaw: (position.yaw * 256.0 / 360.0) as i8,
-                pitch: (position.pitch * 256.0 / 360.0) as i8,
+                yaw: angle_to_byte(position.yaw) as i8,
+                pitch: angle_to_byte(position.pitch) as i8,
             };
             spawn_packet.encode(&mut spawn_payload)?;
             send_payload(socket, ctx, NamedEntitySpawnPacket::PACKET_ID, &spawn_payload).await?;
 
-            // Entity Metadaten (Index 17, Byte 0x7F) fuer die zweite Skin-Schicht
+            // Entity Metadaten: Index 17 (zweite Skin-Schicht)
             let mut meta_payload = BytesMut::new();
             SetEntityMetadataPacket::with_byte(entity_id, 17, 0x7F)
                 .encode(&mut meta_payload)?;
             send_payload(socket, ctx, SetEntityMetadataPacket::PACKET_ID, &meta_payload).await?;
+
+            // Entity Metadaten: Index 0 (Schleichen-Flag) + Index 6 (Pose)
+            let mut meta_payload2 = BytesMut::new();
+            let flags: u8 = 0x00;
+            let pose: i32 = 0;
+            let meta_packet = SetEntityMetadataPacket {
+                entity_id,
+                metadata: vec![
+                    EntityMetadataEntry {
+                        index: 0,
+                        metadata_type: 0,
+                        value: EntityMetadataValue::Byte(flags),
+                    },
+                    EntityMetadataEntry {
+                        index: 6,
+                        metadata_type: 20,
+                        value: EntityMetadataValue::VarInt(pose),
+                    },
+                ],
+            };
+            meta_packet.encode(&mut meta_payload2)?;
+            send_payload(socket, ctx, SetEntityMetadataPacket::PACKET_ID, &meta_payload2).await?;
 
             ctx.known_players.insert(uuid);
         }
@@ -835,6 +905,9 @@ async fn handle_player_event(
                 return Ok(());
             }
 
+            let yaw_byte = angle_to_byte(position.yaw) as i8;
+            let pitch_byte = angle_to_byte(position.pitch) as i8;
+
             // EntityTeleport
             let mut teleport_payload = BytesMut::new();
             let teleport_packet = EntityTeleportPacket {
@@ -842,8 +915,8 @@ async fn handle_player_event(
                 x: position.x,
                 y: position.y,
                 z: position.z,
-                yaw: (position.yaw * 256.0 / 360.0) as i8,
-                pitch: (position.pitch * 256.0 / 360.0) as i8,
+                yaw: yaw_byte,
+                pitch: pitch_byte,
                 on_ground: position.on_ground,
             };
             teleport_packet.encode(&mut teleport_payload)?;
@@ -853,7 +926,7 @@ async fn handle_player_event(
             let mut head_payload = BytesMut::new();
             let head_packet = EntityHeadRotationPacket {
                 entity_id,
-                head_yaw: (position.yaw * 256.0 / 360.0) as i8,
+                head_yaw: yaw_byte,
             };
             head_packet.encode(&mut head_payload)?;
             send_payload(socket, ctx, EntityHeadRotationPacket::PACKET_ID, &head_payload).await?;
@@ -866,6 +939,38 @@ async fn handle_player_event(
             let chat = SystemChatPacket { content, is_action_bar: false };
             chat.encode(&mut payload)?;
             send_payload(socket, ctx, SystemChatPacket::PACKET_ID, &payload).await?;
+        }
+        PlayerEvent::SwingArm { uuid: _, entity_id, hand: _ } => {
+            // Entity Animation (0x04): 0 = Haupthand, 3 = Nebenhand
+            let mut anim_payload = BytesMut::new();
+            let anim_packet = AnimationPacket { entity_id, animation: 0 };
+            anim_packet.encode(&mut anim_payload)?;
+            send_payload(socket, ctx, AnimationPacket::PACKET_ID, &anim_payload).await?;
+        }
+        PlayerEvent::EntityAction { uuid: _, entity_id, action_id } => {
+            // Set Entity Metadata (0x52): Index 0 = flags (0x02=schleichen), Index 6 = Pose (5=schleichen, 0=stehen)
+            let sneaking = action_id == 0;
+            let flags: u8 = if sneaking { 0x02 } else { 0x00 };
+            let pose: i32 = if sneaking { 5 } else { 0 };
+
+            let mut meta_payload = BytesMut::new();
+            let meta_packet = SetEntityMetadataPacket {
+                entity_id,
+                metadata: vec![
+                    EntityMetadataEntry {
+                        index: 0,
+                        metadata_type: 0,
+                        value: EntityMetadataValue::Byte(flags),
+                    },
+                    EntityMetadataEntry {
+                        index: 6,
+                        metadata_type: 20,
+                        value: EntityMetadataValue::VarInt(pose),
+                    },
+                ],
+            };
+            meta_packet.encode(&mut meta_payload)?;
+            send_payload(socket, ctx, SetEntityMetadataPacket::PACKET_ID, &meta_payload).await?;
         }
         PlayerEvent::Leave { uuid, entity_id } => {
             if !ctx.known_players.contains(&uuid) {

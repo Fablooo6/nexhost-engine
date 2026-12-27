@@ -27,6 +27,16 @@ pub enum PlayerEvent {
         username: String,
         message: String,
     },
+    SwingArm {
+        uuid: Uuid,
+        entity_id: i32,
+        hand: i32,
+    },
+    EntityAction {
+        uuid: Uuid,
+        entity_id: i32,
+        action_id: i32,
+    },
 }
 
 pub type EventSender = broadcast::Sender<PlayerEvent>;
@@ -41,6 +51,8 @@ pub trait EventBroadcaster: Send + Sync {
     fn send_move(&self, uuid: Uuid, entity_id: i32, position: Position) -> Result<(), broadcast::error::SendError<PlayerEvent>>;
     fn send_leave(&self, uuid: Uuid, entity_id: i32) -> Result<(), broadcast::error::SendError<PlayerEvent>>;
     fn send_chat(&self, uuid: Uuid, username: String, message: String) -> Result<(), broadcast::error::SendError<PlayerEvent>>;
+    fn send_swing_arm(&self, uuid: Uuid, entity_id: i32, hand: i32) -> Result<(), broadcast::error::SendError<PlayerEvent>>;
+    fn send_entity_action(&self, uuid: Uuid, entity_id: i32, action_id: i32) -> Result<(), broadcast::error::SendError<PlayerEvent>>;
     fn subscribe(&self) -> EventReceiver;
 }
 
@@ -69,6 +81,14 @@ impl EventBroadcaster for EventSender {
 
     fn send_chat(&self, uuid: Uuid, username: String, message: String) -> Result<(), broadcast::error::SendError<PlayerEvent>> {
         self.send(PlayerEvent::Chat { uuid, username, message }).map(|_| ())
+    }
+
+    fn send_swing_arm(&self, uuid: Uuid, entity_id: i32, hand: i32) -> Result<(), broadcast::error::SendError<PlayerEvent>> {
+        self.send(PlayerEvent::SwingArm { uuid, entity_id, hand }).map(|_| ())
+    }
+
+    fn send_entity_action(&self, uuid: Uuid, entity_id: i32, action_id: i32) -> Result<(), broadcast::error::SendError<PlayerEvent>> {
+        self.send(PlayerEvent::EntityAction { uuid, entity_id, action_id }).map(|_| ())
     }
 
     fn subscribe(&self) -> EventReceiver {
@@ -101,6 +121,14 @@ impl EventBroadcaster for Arc<EventSender> {
 
     fn send_chat(&self, uuid: Uuid, username: String, message: String) -> Result<(), broadcast::error::SendError<PlayerEvent>> {
         self.send(PlayerEvent::Chat { uuid, username, message }).map(|_| ())
+    }
+
+    fn send_swing_arm(&self, uuid: Uuid, entity_id: i32, hand: i32) -> Result<(), broadcast::error::SendError<PlayerEvent>> {
+        self.send(PlayerEvent::SwingArm { uuid, entity_id, hand }).map(|_| ())
+    }
+
+    fn send_entity_action(&self, uuid: Uuid, entity_id: i32, action_id: i32) -> Result<(), broadcast::error::SendError<PlayerEvent>> {
+        self.send(PlayerEvent::EntityAction { uuid, entity_id, action_id }).map(|_| ())
     }
 
     fn subscribe(&self) -> EventReceiver {

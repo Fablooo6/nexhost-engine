@@ -51,6 +51,7 @@ pub struct Player {
     pub authenticated: bool,
     pub encrypted: bool,
     pub properties: Vec<Property>,
+    pub sneaking: bool,
 }
 
 impl Player {
@@ -64,6 +65,7 @@ impl Player {
             authenticated: false,
             encrypted: false,
             properties: Vec::new(),
+            sneaking: false,
         }
     }
 
@@ -81,6 +83,10 @@ impl Player {
 
     pub fn set_properties(&mut self, properties: Vec<Property>) {
         self.properties = properties;
+    }
+
+    pub fn set_sneaking(&mut self, sneaking: bool) {
+        self.sneaking = sneaking;
     }
 }
 

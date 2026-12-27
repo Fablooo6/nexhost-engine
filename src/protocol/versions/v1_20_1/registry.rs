@@ -33,6 +33,8 @@ pub fn resolve(
             0x14 => PlayerPositionPacket::decode(data).ok().map(DecodedPacket::PlayerPosition),
             0x15 => PlayerPositionAndRotationPacket::decode(data).ok().map(DecodedPacket::PlayerPositionAndRotation),
             0x16 => PlayerRotationPacket::decode(data).ok().map(DecodedPacket::PlayerRotation),
+            0x1E => EntityActionPacket::decode(data).ok().map(DecodedPacket::EntityAction),
+            0x2F => UseItemPacket::decode(data).ok().map(DecodedPacket::UseItem),
             _ => None,
         },
         ConnectionState::Configuration => match id {

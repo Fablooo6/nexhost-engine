@@ -936,6 +936,7 @@ pub struct EntityMetadataEntry {
 #[derive(Debug, Clone)]
 pub enum EntityMetadataValue {
     Byte(u8),
+    VarInt(i32),
 }
 
 impl SetEntityMetadataPacket {
@@ -961,6 +962,7 @@ impl SetEntityMetadataPacket {
             crate::protocol::codec::write_varint(buf, entry.metadata_type);
             match &entry.value {
                 EntityMetadataValue::Byte(v) => buf.put_u8(*v),
+                EntityMetadataValue::VarInt(v) => crate::protocol::codec::write_varint(buf, *v),
             }
         }
         // Terminator: einzelnes Byte 0xFF (kein VarInt!).
@@ -1156,6 +1158,79 @@ impl PlayerRotationPacket {
     }
 }
 
+/// Use Item packet (0x2F, C→S, Play).
+/// Client swings an arm / uses an item. hand: 0 = main hand, 1 = off hand.
+#[derive(Debug, Clone)]
+pub struct UseItemPacket {
+    pub hand: i32,
+}
+
+impl UseItemPacket {
+    pub const PACKET_ID: i32 = 0x2F;
+    pub const STATE: ConnectionState = ConnectionState::Play;
+
+    pub fn encode(&self, buf: &mut BytesMut) -> Result<()> {
+        crate::protocol::codec::write_varint(buf, self.hand);
+        Ok(())
+    }
+
+    pub fn decode(data: &mut BytesMut) -> Result<Self> {
+        let hand = crate::protocol::codec::read_varint(data)?;
+        Ok(Self { hand })
+    }
+}
+
+/// Entity Action packet (0x1E, C→S, Play).
+/// Client sends entity actions such as start/stop sneaking.
+#[derive(Debug, Clone)]
+pub struct EntityActionPacket {
+    pub entity_id: i32,
+    pub action_id: i32,
+    pub jump_boost: i32,
+}
+
+impl EntityActionPacket {
+    pub const PACKET_ID: i32 = 0x1E;
+    pub const STATE: ConnectionState = ConnectionState::Play;
+
+    pub fn encode(&self, buf: &mut BytesMut) -> Result<()> {
+        crate::protocol::codec::write_varint(buf, self.entity_id);
+        crate::protocol::codec::write_varint(buf, self.action_id);
+        crate::protocol::codec::write_varint(buf, self.jump_boost);
+        Ok(())
+    }
+
+    pub fn decode(data: &mut BytesMut) -> Result<Self> {
+        let entity_id = crate::protocol::codec::read_varint(data)?;
+        let action_id = crate::protocol::codec::read_varint(data)?;
+        let jump_boost = crate::protocol::codec::read_varint(data)?;
+        Ok(Self { entity_id, action_id, jump_boost })
+    }
+}
+
+/// Animation packet (0x04, S→C, Play).
+/// Tells clients to play an animation for an entity.
+#[derive(Debug, Clone)]
+pub struct AnimationPacket {
+    pub entity_id: i32,
+    pub animation: u8,
+}
+
+impl AnimationPacket {
+    pub const PACKET_ID: i32 = 0x04;
+    pub const STATE: ConnectionState = ConnectionState::Play;
+
+    pub fn encode(&self, buf: &mut BytesMut) -> Result<()> {
+        crate::protocol::codec::write_varint(buf, self.entity_id);
+        buf.put_u8(self.animation);
+        Ok(())
+    }
+
+    pub fn decode(_data: &mut BytesMut) -> Result<Self> {
+        Err(EngineError::Internal("Animation decode not implemented".to_string()))
+    }
+}
+
 /// System Chat packet (S→C, ID 0x64, Play).
 /// protocol.json play.toClient packet_system_chat: content (string), isActionBar (bool).
 #[derive(Debug, Clone)]
@@ -1281,6 +1356,8 @@ pub enum DecodedPacket {
     PlayerPositionAndRotation(PlayerPositionAndRotationPacket),
     ChatMessage(ChatMessagePacket),
     PlayerRotation(PlayerRotationPacket),
+    UseItem(UseItemPacket),
+    EntityAction(EntityActionPacket),
     // Configuration packets (C→S)
     FinishConfiguration(FinishConfigurationPacket),
 }
@@ -1324,6 +1401,8 @@ impl DecodedPacket {
             DecodedPacket::PlayerPositionAndRotation(_) => PlayerPositionAndRotationPacket::PACKET_ID,
             DecodedPacket::ChatMessage(_) => ChatMessagePacket::PACKET_ID,
             DecodedPacket::PlayerRotation(_) => PlayerRotationPacket::PACKET_ID,
+            DecodedPacket::UseItem(_) => UseItemPacket::PACKET_ID,
+            DecodedPacket::EntityAction(_) => EntityActionPacket::PACKET_ID,
             DecodedPacket::FinishConfiguration(_) => FinishConfigurationPacket::PACKET_ID,
         }
     }
