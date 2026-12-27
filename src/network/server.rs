@@ -286,9 +286,21 @@ fn chat_json(username: &str, message: &str) -> String {
 /// durch einen Fehler beendet wurde.
 fn cleanup_connection(ctx: &ConnectionCtx, engine: &EngineManager) {
     if let Some(uuid) = ctx.own_uuid {
-        engine.player_manager().remove_player(&uuid);
-        let entity_id = ctx.own_entity_id.unwrap_or(0);
-        let _ = engine.event_tx().send_leave(uuid, entity_id);
+        let own_entity_id = ctx.own_entity_id.unwrap_or(0);
+        // Nur entfernen wenn der gespeicherte Eintrag noch dieser Verbindung
+        // gehoert (gleiche entity_id). Bei erneutem Joinn derselben UUID hat
+        // die neue Verbindung einen anderen entity_id und darf nicht entfernt
+        // werden, wenn die alte Verbindung aufraeumt.
+        let should_remove = {
+            let pm = engine.player_manager();
+            pm.get_player(&uuid)
+                .map(|p| p.entity_id == own_entity_id)
+                .unwrap_or(false)
+        };
+        if should_remove {
+            engine.player_manager().remove_player(&uuid);
+        }
+        let _ = engine.event_tx().send_leave(uuid, own_entity_id);
         if let Some(username) = ctx.own_username.clone() {
             let _ = engine.event_tx().send_chat(uuid, username, "hat das Spiel verlassen.".to_string());
         }
@@ -468,13 +480,18 @@ async fn handle_packet(
                     }
 
                     // Spieler-Session anlegen (Guard vor await freigeben)
+                    // Bei erneutem Joinn derselben UUID ersetzt die neue
+                    // Verbindung den alten Eintrag (entity_id wird neu vergeben).
                     let (player_uuid, player_entity_id) = {
                         let mut player_mgr = engine.player_manager();
-                        let mut player = player_mgr.add_player(mojang_name.clone())?;
+                        let mut player = player_mgr
+                            .add_player_with_profile(
+                                mojang_name.clone(),
+                                mojang_uuid,
+                                player_properties.clone(),
+                            )?;
                         player.set_authenticated();
                         player.set_encrypted();
-                        player.set_uuid(mojang_uuid);
-                        player.set_properties(player_properties.clone());
                         (player.uuid, player.entity_id)
                     };
                     let player_username = mojang_name;
@@ -1011,7 +1028,6 @@ async fn read_more(
 mod tests {
     use super::*;
     use crate::EngineConfig;
-    use crate::player::Player;
 
     #[test]
     fn test_chat_json_is_valid_component() {
@@ -1039,11 +1055,15 @@ mod tests {
             let player = pm.add_player("CleanupTest".to_string()).unwrap();
             player.uuid
         };
+        let own_entity_id = {
+            let pm = engine.player_manager();
+            pm.get_player(&uuid).unwrap().entity_id
+        };
         assert!(engine.player_manager().get_player(&uuid).is_some());
 
         let mut ctx = ConnectionCtx::new();
         ctx.own_uuid = Some(uuid);
-        ctx.own_entity_id = Some(7);
+        ctx.own_entity_id = Some(own_entity_id);
         ctx.own_username = Some("CleanupTest".to_string());
 
         cleanup_connection(&ctx, &engine);

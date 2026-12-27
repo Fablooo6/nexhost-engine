@@ -108,6 +108,23 @@ impl PlayerManager {
         Ok(player)
     }
 
+    /// Legt einen Spieler mit vorgegebener UUID und Properties an.
+    /// Der HashMap-Schluessel und player.uuid stimmen dann ueberein.
+    pub fn add_player_with_profile(
+        &mut self,
+        username: String,
+        uuid: Uuid,
+        properties: Vec<Property>,
+    ) -> Result<Player> {
+        let entity_id = self.next_entity_id;
+        self.next_entity_id += 1;
+        let mut player = Player::new(username.clone(), entity_id);
+        player.set_uuid(uuid);
+        player.set_properties(properties);
+        self.players.insert(uuid, player.clone());
+        Ok(player)
+    }
+
     pub fn get_player(&self, uuid: &Uuid) -> Option<&Player> {
         self.players.get(uuid)
     }
@@ -214,5 +231,42 @@ mod tests {
         manager.add_player("Player2".to_string()).unwrap();
         let players = manager.get_all_players();
         assert_eq!(players.len(), 2);
+    }
+
+    #[test]
+    fn test_add_player_with_profile() {
+        use crate::protocol::versions::v1_20_1::packets::Property;
+        let uuid = uuid::Uuid::parse_str("123e4567-e89b-12d3-a456-426614174000").unwrap();
+        let properties = vec![Property {
+            name: "textures".to_string(),
+            value: "eyJ0ZXh0dXJlcyI6eyJTSUlOIjp7InVybCI6Imh0dHA6Ly9leGFtcGxlLmNvbS9za2luLnBuZyJ9fX0=".to_string(),
+            is_signed: true,
+            signature: Some("sig".to_string()),
+        }];
+
+        let mut manager = PlayerManager::new();
+        let player = manager
+            .add_player_with_profile("MojangPlayer".to_string(), uuid, properties.clone())
+            .unwrap();
+
+        // HashMap-Schluessel und player.uuid sind dieselbe Mojang-UUID
+        assert_eq!(player.uuid, uuid);
+
+        // get_player findet den Spieler mit der Mojang-UUID und Properties
+        let p = manager.get_player(&uuid).unwrap();
+        assert_eq!(p.uuid, uuid);
+        assert_eq!(p.username, "MojangPlayer");
+        assert_eq!(p.properties, properties);
+
+        // get_all_players enthaelt ihn genau einmal
+        let all = manager.get_all_players();
+        assert_eq!(all.len(), 1);
+        assert_eq!(all[0].uuid, uuid);
+
+        // remove_player leert die Liste
+        let removed = manager.remove_player(&uuid);
+        assert!(removed.is_some());
+        assert_eq!(manager.player_count(), 0);
+        assert!(manager.get_player(&uuid).is_none());
     }
 }

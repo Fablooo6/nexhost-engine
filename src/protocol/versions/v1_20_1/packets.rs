@@ -231,7 +231,7 @@ pub struct LoginSuccessPacket {
 }
 
 /// Eine Eigenschaft des Spielers (z. B. Textures für die Skin).
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 pub struct Property {
     pub name: String,
     pub value: String,
