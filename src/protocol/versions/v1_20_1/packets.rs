@@ -881,25 +881,25 @@ impl PlayerInfoUpdatePacket {
                     crate::protocol::codec::write_varint(buf, 0);
                 }
             }
-            if self.action & 0x02 != 0 {
+            if self.action & 0x04 != 0 {
                 // update_gamemode
                 if let Some(gm) = entry.gamemode {
                     crate::protocol::codec::write_varint(buf, gm);
                 }
             }
-            if self.action & 0x04 != 0 {
+            if self.action & 0x08 != 0 {
                 // update_listed
                 if let Some(listed) = entry.listed {
                     buf.put_u8(if listed { 1 } else { 0 });
                 }
             }
-            if self.action & 0x08 != 0 {
+            if self.action & 0x10 != 0 {
                 // update_latency
                 if let Some(latency) = entry.latency {
                     crate::protocol::codec::write_varint(buf, latency);
                 }
             }
-            if self.action & 0x10 != 0 {
+            if self.action & 0x20 != 0 {
                 // update_display_name
                 if let Some(name) = &entry.display_name {
                     buf.put_u8(1);
@@ -1365,6 +1365,42 @@ mod tests {
         assert_eq!(decoded.world_name, original.world_name);
         assert_eq!(decoded.view_distance, original.view_distance);
         assert_eq!(decoded.portal_cooldown, original.portal_cooldown);
+    }
+
+    #[test]
+    fn test_player_info_update_action_0x09_bytes() {
+        // action 0x09 = add_player (0x01) + update_listed (0x08)
+        let uuid = uuid::Uuid::parse_str("123e4567-e89b-12d3-a456-426614174000").unwrap();
+        let packet = PlayerInfoUpdatePacket {
+            action: 0x09,
+            entries: vec![PlayerInfoEntry {
+                uuid,
+                profile: Some(GameProfile {
+                    name: "TestPlayer".to_string(),
+                    properties: Vec::new(),
+                }),
+                gamemode: None,
+                listed: Some(true),
+                latency: None,
+                display_name: None,
+            }],
+        };
+        let mut buf = BytesMut::new();
+        packet.encode(&mut buf).unwrap();
+
+        // Aktion + Eintragszahl
+        assert_eq!(buf[0], 0x09);
+        assert_eq!(buf[1], 0x01);
+        // UUID (16 Bytes)
+        assert_eq!(&buf[2..18], uuid.as_bytes());
+        // add_player: profilname "TestPlayer" (VarInt-Länge 0x0a + 10 Bytes)
+        assert_eq!(buf[18], 0x0a);
+        assert_eq!(&buf[19..29], b"TestPlayer");
+        // Properties-Count VarInt 0
+        assert_eq!(buf[29], 0x00);
+        // update_listed: letztes Byte des Eintrags muss 1 sein (listed = true)
+        assert_eq!(buf.last(), Some(&1));
+        assert_eq!(buf.len(), 31);
     }
 }
 
