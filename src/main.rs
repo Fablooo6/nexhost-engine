@@ -34,9 +34,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     if let Some((sx, sy, sz)) = storage::read_spawn_point(world_path) {
         let mut wm = engine.world_manager();
         wm.set_spawn_position(Position {
-            x: sx as f64,
+            x: sx as f64 + 0.5,
             y: sy as f64,
-            z: sz as f64,
+            z: sz as f64 + 0.5,
             ..Default::default()
         });
         info!("Spawnpunkt aus level.dat: {} {} {}", sx, sy, sz);

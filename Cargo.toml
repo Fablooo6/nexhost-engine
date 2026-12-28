@@ -11,7 +11,7 @@ tokio = { version = "1", features = ["full"] }
 bytes = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-fastnbt = "0.8"
+fastnbt = "2"
 flate2 = "1"
 tracing = "0.1"
 tracing-subscriber = "0.3"
@@ -39,3 +39,10 @@ opt-level = 3
 panic = "abort"
 strip = true
 
+
+# Auch im Debug-Build optimieren, sonst laden Chunks sehr langsam (AES, zlib)
+[profile.dev]
+opt-level = 1
+
+[profile.dev.package."*"]
+opt-level = 3

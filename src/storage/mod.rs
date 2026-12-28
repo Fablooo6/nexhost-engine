@@ -201,7 +201,7 @@ pub fn read_spawn_point(world_path: &Path) -> Option<(i32, i32, i32)> {
         spawn_z: i32,
     }
 
-    let level: LevelDat = fastnbt::de::from_bytes(&decompressed).ok()?;
+    let level: LevelDat = fastnbt::from_bytes(&decompressed).ok()?;
     Some((level.data.spawn_x, level.data.spawn_y, level.data.spawn_z))
 }
 

@@ -18,7 +18,7 @@ use crate::protocol::versions::v1_20_1::packets::{
     SetEntityMetadataPacket, SystemChatPacket,
 };
 use crate::EngineManager;
-use bytes::{Buf, BufMut, BytesMut};
+use bytes::{Buf, BytesMut};
 use flate2::write::ZlibEncoder;
 use flate2::Compression;
 use std::collections::HashSet;
@@ -722,52 +722,28 @@ async fn send_chunks_around(
     ctx.sent_chunks
         .retain(|&(x, z)| (x - center.x).abs() <= vd && (z - center.z).abs() <= vd);
 
-    let world_path = engine.storage().world_path().to_path_buf();
+    let has_world = engine.storage().world_path().join("region").is_dir();
 
     for x in center.x - vd..=center.x + vd {
         for z in center.z - vd..=center.z + vd {
             if ctx.sent_chunks.insert((x, z)) {
-                let coord = ChunkCoord::new(x, z);
-
-                // Chunk aus der Welt laden (nur Lesen).
-                let parsed = {
-                    let mut storage = engine.storage();
-                    match storage.load_chunk(coord) {
-                        Ok(Some(nbt)) => match nbt_chunk::parse_chunk_nbt(coord, &nbt) {
-                            Ok(p) => p,
-                            Err(e) => {
-                                warn!(
-                                    "Chunk NBT parse error for {:?} (path {}): {}",
-                                    coord,
-                                    world_path.display(),
-                                    e
-                                );
-                                nbt_chunk::air_chunk(coord)
-                            }
-                        },
-                        Ok(None) => {
-                            warn!(
-                                "Chunk nicht gefunden: {:?} (Region-Pfad {})",
-                                coord,
-                                world_path.display()
-                            );
-                            nbt_chunk::air_chunk(coord)
-                        }
-                        Err(e) => {
-                            warn!(
-                                "Chunk Lesefehler fuer {:?} (path {}): {}",
-                                coord,
-                                world_path.display(),
-                                e
-                            );
-                            nbt_chunk::air_chunk(coord)
-                        }
+                // Der Storage-Guard endet vor dem naechsten await
+                let loaded = engine.storage().load_chunk(ChunkCoord::new(x, z));
+                let data = match loaded {
+                    Ok(Some(nbt)) => nbt_chunk::encode_world_chunk(x, z, &nbt).unwrap_or_else(|e| {
+                        warn!("Chunk {},{} nicht lesbar: {}", x, z, e);
+                        nbt_chunk::encode_air_chunk(x, z)
+                    }),
+                    Ok(None) if has_world => nbt_chunk::encode_air_chunk(x, z),
+                    Ok(None) => nbt_chunk::encode_flat_chunk(x, z),
+                    Err(e) => {
+                        warn!("Chunk {},{} Lesefehler: {}", x, z, e);
+                        nbt_chunk::encode_air_chunk(x, z)
                     }
-                }; // Storage-Guard wird hier sofort wieder fallengelassen
+                };
 
                 let mut payload = BytesMut::new();
-                MapChunkPacket::from_parsed_chunk(coord, &parsed)
-                    .encode(&mut payload)?;
+                MapChunkPacket { data }.encode(&mut payload)?;
                 send_payload(socket, ctx, MapChunkPacket::PACKET_ID, &payload).await?;
             }
         }

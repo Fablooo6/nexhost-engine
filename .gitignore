@@ -26,3 +26,5 @@ server.log
 # Kilo internal
 .kilo/plans/
 .kilo/sessions/
+# Weltlader / server world
+world/
