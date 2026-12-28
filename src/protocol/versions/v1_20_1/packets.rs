@@ -416,11 +416,11 @@ impl JoinGamePacket {
     pub const STATE: ConnectionState = ConnectionState::Play;
 
     /// Erstellt einen Standard-JoinGame-Paket für Overworld.
-    pub fn new_overworld(entity_id: i32, max_players: i32, view_distance: i32) -> Self {
+    pub fn new_overworld(entity_id: i32, max_players: i32, view_distance: i32, gamemode: u8) -> Self {
         Self {
             entity_id,
             is_hardcore: false,
-            gamemode: 0, // Survival
+            gamemode,
             previous_gamemode: 255, // -1 als u8 (kein vorheriger Gamemode)
             world_names: vec!["minecraft:overworld".to_string()],
             dimension_type: "minecraft:overworld".to_string(),
@@ -660,6 +660,157 @@ impl MapChunkPacket {
     pub fn encode(&self, buf: &mut BytesMut) -> Result<()> {
         buf.extend_from_slice(&self.data);
         Ok(())
+    }
+}
+
+/// Player Action packet (0x1D, C→S, Play).
+/// Blockabbau / Blockplatzierung. status: 0 = beginnen, 1 = abbrechen, 2 = loslassen.
+#[derive(Debug, Clone)]
+pub struct PlayerActionPacket {
+    pub status: i32,
+    pub position: i64, // gepackte Blockposition (x:26, z:26, y:12 Bit, signiert)
+    pub face: i8,
+    pub sequence: i32,
+}
+
+impl PlayerActionPacket {
+    pub const PACKET_ID: i32 = 0x1D;
+    pub const STATE: ConnectionState = ConnectionState::Play;
+
+    pub fn encode(&self, buf: &mut BytesMut) -> Result<()> {
+        crate::protocol::codec::write_varint(buf, self.status);
+        buf.put_i64(self.position);
+        buf.put_i8(self.face);
+        crate::protocol::codec::write_varint(buf, self.sequence);
+        Ok(())
+    }
+
+    pub fn decode(data: &mut BytesMut) -> Result<Self> {
+        let status = crate::protocol::codec::read_varint(data)?;
+        let position = data.get_i64();
+        let face = data.get_i8();
+        let sequence = crate::protocol::codec::read_varint(data)?;
+        Ok(Self {
+            status,
+            position,
+            face,
+            sequence,
+        })
+    }
+}
+
+/// Block Update packet (0x0A, S→C, Play).
+/// Setzt den Blockstate an einer Position für alle Clients.
+#[derive(Debug, Clone)]
+pub struct BlockUpdatePacket {
+    pub position: i64,
+    pub block_id: i32,
+}
+
+impl BlockUpdatePacket {
+    pub const PACKET_ID: i32 = 0x0A;
+    pub const STATE: ConnectionState = ConnectionState::Play;
+
+    pub fn encode(&self, buf: &mut BytesMut) -> Result<()> {
+        buf.put_i64(self.position);
+        crate::protocol::codec::write_varint(buf, self.block_id);
+        Ok(())
+    }
+
+    pub fn decode(data: &mut BytesMut) -> Result<Self> {
+        let position = data.get_i64();
+        let block_id = crate::protocol::codec::read_varint(data)?;
+        Ok(Self { position, block_id })
+    }
+}
+
+/// Acknowledge Block Change packet (0x06, S→C, Play).
+/// Bestätigt eine Client-Blockaktion anhand der Sequence.
+#[derive(Debug, Clone)]
+pub struct AcknowledgeBlockChangePacket {
+    pub sequence: i32,
+}
+
+impl AcknowledgeBlockChangePacket {
+    pub const PACKET_ID: i32 = 0x06;
+    pub const STATE: ConnectionState = ConnectionState::Play;
+
+    pub fn encode(&self, buf: &mut BytesMut) -> Result<()> {
+        crate::protocol::codec::write_varint(buf, self.sequence);
+        Ok(())
+    }
+
+    pub fn decode(data: &mut BytesMut) -> Result<Self> {
+        let sequence = crate::protocol::codec::read_varint(data)?;
+        Ok(Self { sequence })
+    }
+}
+
+/// Abilities packet (0x34, S→C, Play).
+/// Spieler-Fähigkeiten (Gamemode, Flug, Geschwindigkeiten).
+#[derive(Debug, Clone)]
+pub struct AbilitiesPacket {
+    pub flags: u8,
+    pub flying_speed: f32,
+    pub walking_speed: f32,
+}
+
+impl AbilitiesPacket {
+    pub const PACKET_ID: i32 = 0x34;
+    pub const STATE: ConnectionState = ConnectionState::Play;
+
+    pub fn encode(&self, buf: &mut BytesMut) -> Result<()> {
+        buf.put_u8(self.flags);
+        buf.put_f32(self.flying_speed);
+        buf.put_f32(self.walking_speed);
+        Ok(())
+    }
+
+    pub fn decode(data: &mut BytesMut) -> Result<Self> {
+        let flags = data.get_u8();
+        let flying_speed = data.get_f32();
+        let walking_speed = data.get_f32();
+        Ok(Self {
+            flags,
+            flying_speed,
+            walking_speed,
+        })
+    }
+}
+
+/// World Event packet (0x25, S→C, Play).
+/// Effekt (z. B. 2001 = Block zerbrechen) mit Partikeln und Sound.
+#[derive(Debug, Clone)]
+pub struct WorldEventPacket {
+    pub effect_id: i32,
+    pub position: i64,
+    pub data: i32,
+    pub global: bool,
+}
+
+impl WorldEventPacket {
+    pub const PACKET_ID: i32 = 0x25;
+    pub const STATE: ConnectionState = ConnectionState::Play;
+
+    pub fn encode(&self, buf: &mut BytesMut) -> Result<()> {
+        crate::protocol::codec::write_varint(buf, self.effect_id);
+        buf.put_i64(self.position);
+        crate::protocol::codec::write_varint(buf, self.data);
+        buf.put_u8(if self.global { 1 } else { 0 });
+        Ok(())
+    }
+
+    pub fn decode(data: &mut BytesMut) -> Result<Self> {
+        let effect_id = crate::protocol::codec::read_varint(data)?;
+        let position = data.get_i64();
+        let data_val = crate::protocol::codec::read_varint(data)?;
+        let global = data.get_u8() != 0;
+        Ok(Self {
+            effect_id,
+            position,
+            data: data_val,
+            global,
+        })
     }
 }
 
@@ -1317,6 +1468,10 @@ pub enum DecodedPacket {
     SpawnPosition(SpawnPositionPacket),
     JoinGame(JoinGamePacket),
     MapChunk(MapChunkPacket),
+    BlockUpdate(BlockUpdatePacket),
+    AcknowledgeBlockChange(AcknowledgeBlockChangePacket),
+    Abilities(AbilitiesPacket),
+    WorldEvent(WorldEventPacket),
     PlayerPositionAndLook(PlayerPositionAndLookPacket),
     SystemChat(SystemChatPacket),
     PlayerInfoUpdate(PlayerInfoUpdatePacket),
@@ -1329,6 +1484,7 @@ pub enum DecodedPacket {
     TeleportConfirm(TeleportConfirmPacket),
     PlayerPosition(PlayerPositionPacket),
     PlayerPositionAndRotation(PlayerPositionAndRotationPacket),
+    PlayerAction(PlayerActionPacket),
     ChatMessage(ChatMessagePacket),
     PlayerRotation(PlayerRotationPacket),
     UseItem(UseItemPacket),
@@ -1362,6 +1518,10 @@ impl DecodedPacket {
             DecodedPacket::SpawnPosition(_) => SpawnPositionPacket::PACKET_ID,
             DecodedPacket::JoinGame(_) => JoinGamePacket::PACKET_ID,
             DecodedPacket::MapChunk(_) => MapChunkPacket::PACKET_ID,
+            DecodedPacket::BlockUpdate(_) => BlockUpdatePacket::PACKET_ID,
+            DecodedPacket::AcknowledgeBlockChange(_) => AcknowledgeBlockChangePacket::PACKET_ID,
+            DecodedPacket::Abilities(_) => AbilitiesPacket::PACKET_ID,
+            DecodedPacket::WorldEvent(_) => WorldEventPacket::PACKET_ID,
             DecodedPacket::PlayerPositionAndLook(_) => PlayerPositionAndLookPacket::PACKET_ID,
             DecodedPacket::SystemChat(_) => SystemChatPacket::PACKET_ID,
             DecodedPacket::PlayerInfoUpdate(_) => PlayerInfoUpdatePacket::PACKET_ID,
@@ -1374,6 +1534,7 @@ impl DecodedPacket {
             DecodedPacket::TeleportConfirm(_) => TeleportConfirmPacket::PACKET_ID,
             DecodedPacket::PlayerPosition(_) => PlayerPositionPacket::PACKET_ID,
             DecodedPacket::PlayerPositionAndRotation(_) => PlayerPositionAndRotationPacket::PACKET_ID,
+            DecodedPacket::PlayerAction(_) => PlayerActionPacket::PACKET_ID,
             DecodedPacket::ChatMessage(_) => ChatMessagePacket::PACKET_ID,
             DecodedPacket::PlayerRotation(_) => PlayerRotationPacket::PACKET_ID,
             DecodedPacket::UseItem(_) => UseItemPacket::PACKET_ID,
@@ -1483,7 +1644,7 @@ mod tests {
 
     #[test]
     fn test_join_game_nbt_roundtrip() {
-        let original = JoinGamePacket::new_overworld(17, 20, 6);
+        let original = JoinGamePacket::new_overworld(17, 20, 6, 0);
         let mut buf = BytesMut::new();
         original.encode(&mut buf).unwrap();
         let decoded = JoinGamePacket::decode(&mut buf).unwrap();

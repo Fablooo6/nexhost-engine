@@ -2,6 +2,7 @@
 //! "Chunk Data and Update Light" (0x24).
 
 use crate::biome_map::biome_id;
+use crate::block_changes::BlockChangeStore;
 use crate::block_state_map::block_state_id;
 use crate::chunk::ChunkCoord;
 use crate::error::{EngineError, Result};
@@ -152,6 +153,25 @@ impl Column {
         section.blocks.get(index).copied()
     }
 
+    /// Wendet eine Block-Änderung auf einen absoluten Weltblock an.
+    /// Tuning: Sections außerhalb von MIN_SECTION.. werden ignoriert.
+    pub fn apply_block_change(&mut self, x: i32, y: i32, z: i32, state_id: u32) {
+        let section_y = y.div_euclid(16);
+        let section_index = section_y - i32::from(MIN_SECTION);
+        let Ok(section_index) = usize::try_from(section_index) else { return };
+        let section = match self.sections.get_mut(section_index) {
+            Some(s) => s,
+            None => return,
+        };
+        let local_y = y.rem_euclid(16) as usize;
+        let lx = x.rem_euclid(16) as usize;
+        let lz = z.rem_euclid(16) as usize;
+        let index = (local_y << 8) | (lz << 4) | lx;
+        if let Some(block) = section.blocks.get_mut(index) {
+            *block = state_id;
+        }
+    }
+
     fn air() -> Self {
         let plains = biome_id("minecraft:plains").unwrap_or(0);
         Self {
@@ -213,7 +233,8 @@ impl Column {
         Ok(column)
     }
 
-    fn encode(mut self, x: i32, z: i32) -> Vec<u8> {
+    fn encode(mut self, x: i32, z: i32, changes: &BlockChangeStore) -> Vec<u8> {
+        changes.apply_to_column(&mut self, x, z);
         // Ueber der hoechsten gespeicherten Section ist voller Himmel
         let above = self.sky.iter().rposition(Option::is_some).map_or(0, |i| i + 1);
         for light in self.sky.iter_mut().skip(above) {
@@ -286,22 +307,22 @@ static CAVE_AIR: once_cell::sync::Lazy<Option<u32>> =
     once_cell::sync::Lazy::new(|| block_state_id("cave_air", &BTreeMap::new()));
 
 /// Paket-Inhalt fuer einen Chunk aus der Welt.
-pub fn encode_world_chunk(x: i32, z: i32, nbt: &[u8]) -> Result<Vec<u8>> {
-    Ok(Column::from_nbt(nbt)?.encode(x, z))
+pub fn encode_world_chunk(x: i32, z: i32, nbt: &[u8], changes: &BlockChangeStore) -> Result<Vec<u8>> {
+    Ok(Column::from_nbt(nbt)?.encode(x, z, changes))
 }
 
 /// Luft-Chunk (nicht generiert oder kaputt).
-pub fn encode_air_chunk(x: i32, z: i32) -> Vec<u8> {
-    Column::air().encode(x, z)
+pub fn encode_air_chunk(x: i32, z: i32, changes: &BlockChangeStore) -> Vec<u8> {
+    Column::air().encode(x, z, changes)
 }
 
 /// Steinboden bis y=63, falls es gar keine Welt gibt.
-pub fn encode_flat_chunk(x: i32, z: i32) -> Vec<u8> {
+pub fn encode_flat_chunk(x: i32, z: i32, changes: &BlockChangeStore) -> Vec<u8> {
     let mut column = Column::air();
     for section in column.sections.iter_mut().take(8) {
         section.blocks = vec![1; 4096];
     }
-    column.encode(x, z)
+    column.encode(x, z, changes)
 }
 
 /// Gibt die Blockstate-ID an absoluter Weltposition (x, y, z) aus dem Chunk-NBT zurück.
@@ -423,12 +444,31 @@ mod tests {
 
     #[test]
     fn test_broken_nbt_is_error() {
-        assert!(encode_world_chunk(0, 0, &[1, 2, 3]).is_err());
+        assert!(encode_world_chunk(0, 0, &[1, 2, 3], &BlockChangeStore::default()).is_err());
     }
 
     #[test]
     fn test_air_chunk_starts_with_coords_and_empty_heightmaps() {
-        let packet = encode_air_chunk(1, -3);
+        let packet = encode_air_chunk(1, -3, &BlockChangeStore::default());
         assert_eq!(&packet[..12], &[0, 0, 0, 1, 0xFF, 0xFF, 0xFF, 0xFD, 0x0A, 0, 0, 0]);
+    }
+
+    #[test]
+    fn test_apply_block_change_is_visible_in_encoded_chunk() {
+        use crate::block;
+        let mut column = Column::air();
+        column.apply_block_change(5, 64, 7, block::BLOCK_STONE as u32);
+        assert_eq!(column.block_state_id_at(5, 64, 7), Some(1));
+
+        // Ohne Änderung bleibt Stein im Chunk kodiert (Block count > 0).
+        let original = column.encode(0, 0, &BlockChangeStore::default());
+
+        // Mit Änderung zurück auf Luft verschwindet der Block aus dem Chunk.
+        let mut column2 = Column::air();
+        column2.apply_block_change(5, 64, 7, block::BLOCK_STONE as u32);
+        let mut changes = BlockChangeStore::new();
+        changes.set((5, 64, 7), 0);
+        let changed = column2.encode(0, 0, &changes);
+        assert_ne!(original, changed);
     }
 }

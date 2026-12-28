@@ -5,6 +5,7 @@
 
 pub mod authentication;
 pub mod block;
+pub mod block_changes;
 pub mod block_state_map;
 pub mod biome_map;
 pub mod chunk;
@@ -18,6 +19,7 @@ pub mod storage;
 pub mod world;
 
 use crate::authentication::Authenticator;
+use crate::block_changes::BlockChangeStore;
 use crate::network::events::{create_event_channel, EventSender};
 use crate::player::PlayerManager;
 use crate::player_state::PlayerStateStore;
@@ -71,6 +73,7 @@ pub struct EngineManager {
     player_state: std::sync::Mutex<PlayerStateStore>,
     world_manager: parking_lot::Mutex<WorldManager>,
     storage: parking_lot::Mutex<StorageManager>,
+    block_changes: parking_lot::Mutex<BlockChangeStore>,
     event_tx: Arc<EventSender>,
 }
 
@@ -97,6 +100,7 @@ impl EngineManager {
             player_state: std::sync::Mutex::new(PlayerStateStore::load(player_state_path)),
             world_manager: parking_lot::Mutex::new(world_manager),
             storage: parking_lot::Mutex::new(storage),
+            block_changes: parking_lot::Mutex::new(BlockChangeStore::new()),
             event_tx: Arc::new(event_tx),
         }
     }
@@ -135,6 +139,10 @@ impl EngineManager {
 
     pub fn storage(&self) -> parking_lot::MutexGuard<'_, StorageManager> {
         self.storage.lock()
+    }
+
+    pub fn block_changes(&self) -> parking_lot::MutexGuard<'_, BlockChangeStore> {
+        self.block_changes.lock()
     }
 
     pub fn event_tx(&self) -> Arc<EventSender> {

@@ -88,6 +88,10 @@ impl Player {
     pub fn set_sneaking(&mut self, sneaking: bool) {
         self.sneaking = sneaking;
     }
+
+    pub fn set_gamemode(&mut self, gamemode: GameMode) {
+        self.gamemode = gamemode;
+    }
 }
 
 /// Verwaltet alle Spieler-Sessions.

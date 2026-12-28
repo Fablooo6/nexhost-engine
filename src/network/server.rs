@@ -4,18 +4,22 @@ use crate::authentication::{
     AesEncryption, Authenticator, COMPRESSION_THRESHOLD, VerifyToken, compute_server_id_hash,
     fetch_mojang_profile,
 };
+use crate::block_changes::{pack_position, unpack_position};
 use crate::chunk::ChunkCoord;
 use crate::error::{ConnectionState, EngineError, Result};
 use crate::network::events::{EventBroadcaster, PlayerEvent};
 use crate::nbt_chunk;
+use crate::player::GameMode;
 use crate::player::Position;
 use crate::protocol::codec;
 use crate::protocol::versions::v1_20_1::packets::{
-    AnimationPacket, DecodedPacket, DisconnectPacket, EncryptionRequestPacket, EntityDestroyPacket,
+    AcknowledgeBlockChangePacket, AbilitiesPacket, AnimationPacket, BlockUpdatePacket,
+    DecodedPacket, DisconnectPacket, EncryptionRequestPacket, EntityDestroyPacket,
     EntityHeadRotationPacket, EntityTeleportPacket, EntityMetadataEntry, EntityMetadataValue,
-    GameProfile, HandshakePacket, LoginSuccessPacket, MapChunkPacket, NamedEntitySpawnPacket,
-    PlayerInfoEntry, PlayerInfoRemovePacket, PlayerInfoUpdatePacket, Property,
-    SetEntityMetadataPacket, SystemChatPacket,
+    GameProfile, HandshakePacket, LoginSuccessPacket, MapChunkPacket,
+    NamedEntitySpawnPacket, PlayerInfoEntry, PlayerInfoRemovePacket,
+    PlayerInfoUpdatePacket, Property, SetEntityMetadataPacket, SystemChatPacket,
+    WorldEventPacket,
 };
 use crate::EngineManager;
 use bytes::{Buf, BytesMut};
@@ -510,10 +514,11 @@ async fn handle_packet(
                         );
                     }
 
-                    // Spieler-Session anlegen (Guard vor await freigeben)
-                    // Bei erneutem Joinn derselben UUID ersetzt die neue
-                    // Verbindung den alten Eintrag (entity_id wird neu vergeben).
-                    let (player_uuid, player_entity_id) = {
+                    // Spieler-Session anlegen (Guard vor await freigeben).
+                    // add_player_with_profile speichert einen Klon, bevor es den
+                    // Spieler zurueckgibt; deshalb werden die Mutierungen unten auf
+                    // den gespeicherten Eintrag ubertragen.
+                    let player_uuid = {
                         let mut player_mgr = engine.player_manager();
                         let mut player = player_mgr
                             .add_player_with_profile(
@@ -523,8 +528,23 @@ async fn handle_packet(
                             )?;
                         player.set_authenticated();
                         player.set_encrypted();
-                        (player.uuid, player.entity_id)
+                        player.set_gamemode(GameMode::Creative);
+                        player.uuid
                     };
+                    let player_entity_id = {
+                        let pm = engine.player_manager();
+                        pm.get_player(&player_uuid)
+                            .map(|p| p.entity_id)
+                            .expect("spieler appena eingefuegt")
+                    };
+                    {
+                        let mut pm = engine.player_manager();
+                        if let Some(p) = pm.get_player_mut(&player_uuid) {
+                            p.set_authenticated();
+                            p.set_encrypted();
+                            p.set_gamemode(GameMode::Creative);
+                        }
+                    }
                     let player_username = mojang_name;
                     ctx.uuid = Some(player_uuid.to_string());
                     ctx.own_uuid = Some(player_uuid);
@@ -713,6 +733,53 @@ async fn handle_packet(
                         let _ = engine.event_tx().send_swing_arm(uuid, entity_id, use_item.hand);
                     }
                 }
+                DecodedPacket::PlayerAction(action) => {
+                    // Blockabbau im Kreativmodus: status 0 = abbauen beginnen.
+                    if action.status != 0 {
+                        return Ok(());
+                    }
+                    let is_creative = {
+                        let pm = engine.player_manager();
+                        pm.get_player(&ctx.own_uuid.unwrap_or_default())
+                            .map(|p| p.gamemode == GameMode::Creative)
+                            .unwrap_or(false)
+                    };
+                    if !is_creative {
+                        return Ok(());
+                    }
+                    let (x, y, z) = unpack_position(action.position);
+                    let pos = (x, y, z);
+
+                    // Alten State ermitteln (RAM-Vorrat, dann Speicher, sonst Luft).
+                    let old_state = {
+                        let store = engine.block_changes();
+                        store.get(pos).unwrap_or_else(|| block_state_at(engine, x, y, z))
+                    };
+
+                    // Änderung im RAM speichern (Luft = 0).
+                    {
+                        let mut store = engine.block_changes();
+                        store.set(pos, 0);
+                    }
+
+                    // Dem abbauenden Spieler IMMER die Sequence bestaetigen.
+                    let mut ack_payload = BytesMut::new();
+                    AcknowledgeBlockChangePacket { sequence: action.sequence }
+                        .encode(&mut ack_payload)?;
+                    send_payload(
+                        socket,
+                        ctx,
+                        AcknowledgeBlockChangePacket::PACKET_ID,
+                        &ack_payload,
+                    )
+                    .await?;
+
+                    // Änderung an alle (Block Update) und an die Anderen (World Event) via Event.
+                    let digger_uuid = ctx.own_uuid.expect("own_uuid im Play-Zustand gesetzt");
+                    let _ = engine
+                        .event_tx()
+                        .send_block_broken(digger_uuid, pos, old_state, 0);
+                }
                 DecodedPacket::EntityAction(entity_action) => {
                     // Schleichen / Stehen an alle anderen Spieler melden
                     if let (Some(uuid), Some(entity_id)) = (ctx.own_uuid, ctx.own_entity_id) {
@@ -754,9 +821,14 @@ async fn send_initial_play_packets(
     let uuid = ctx.own_uuid.expect("own_uuid gesetzt nach Login");
     let username = ctx.own_username.clone().unwrap_or_default();
 
+    let gamemode = {
+        let pm = engine.player_manager();
+        pm.get_player(&uuid).map(|p| p.gamemode as i32).unwrap_or(0)
+    };
+
     // 1. JoinGame
     let mut join_payload = BytesMut::new();
-    let join = JoinGamePacket::new_overworld(player_entity_id, max_players, view_distance);
+    let join = JoinGamePacket::new_overworld(player_entity_id, max_players, view_distance, gamemode as u8);
     join.encode(&mut join_payload)?;
     info!("Sending JoinGame packet ({} bytes)", join_payload.len());
     send_payload(socket, ctx, JoinGamePacket::PACKET_ID, &join_payload).await?;
@@ -766,10 +838,6 @@ async fn send_initial_play_packets(
     let properties = {
         let pm = engine.player_manager();
         pm.get_player(&uuid).map(|p| p.properties.clone()).unwrap_or_default()
-    };
-    let gamemode = {
-        let pm = engine.player_manager();
-        pm.get_player(&uuid).map(|p| p.gamemode as i32).unwrap_or(0)
     };
     let mut info_payload = BytesMut::new();
     let info_packet = PlayerInfoUpdatePacket {
@@ -789,6 +857,17 @@ async fn send_initial_play_packets(
     info_packet.encode(&mut info_payload)?;
     send_payload(socket, ctx, PlayerInfoUpdatePacket::PACKET_ID, &info_payload).await?;
     info!("Player Info Update fuer selbst gesendet");
+
+    // 3. Player Abilities (Kreativmodus: fliegen, unverwundbar)
+    let mut abilities_payload = BytesMut::new();
+    let abilities = AbilitiesPacket {
+        flags: 0x0D,
+        flying_speed: 0.05,
+        walking_speed: 0.1,
+    };
+    abilities.encode(&mut abilities_payload)?;
+    send_payload(socket, ctx, AbilitiesPacket::PACKET_ID, &abilities_payload).await?;
+    info!("Player Abilities gesendet");
 
     // 3. Center Chunk setzen
     let center = ChunkCoord::from_block_pos(player_pos.x as i32, player_pos.z as i32);
@@ -918,22 +997,34 @@ async fn send_map_chunk(
 ) -> Result<()> {
     // Der Storage-Guard endet vor dem naechsten await
     let loaded = engine.storage().load_chunk(ChunkCoord::new(x, z));
-    let data = match loaded {
-        Ok(Some(nbt)) => nbt_chunk::encode_world_chunk(x, z, &nbt).unwrap_or_else(|e| {
-            warn!("Chunk {},{} nicht lesbar: {}", x, z, e);
-            nbt_chunk::encode_air_chunk(x, z)
-        }),
-        Ok(None) if has_world => nbt_chunk::encode_air_chunk(x, z),
-        Ok(None) => nbt_chunk::encode_flat_chunk(x, z),
-        Err(e) => {
-            warn!("Chunk {},{} Lesefehler: {}", x, z, e);
-            nbt_chunk::encode_air_chunk(x, z)
+    // Block-Änderungen (RAM) synchron anwenden; Guard vor dem await fallen lassen.
+    let data = {
+        let store = engine.block_changes();
+        match loaded {
+            Ok(Some(nbt)) => nbt_chunk::encode_world_chunk(x, z, &nbt, &store).unwrap_or_else(|e| {
+                warn!("Chunk {},{} nicht lesbar: {}", x, z, e);
+                nbt_chunk::encode_air_chunk(x, z, &store)
+            }),
+            Ok(None) if has_world => nbt_chunk::encode_air_chunk(x, z, &store),
+            Ok(None) => nbt_chunk::encode_flat_chunk(x, z, &store),
+            Err(e) => {
+                warn!("Chunk {},{} Lesefehler: {}", x, z, e);
+                nbt_chunk::encode_air_chunk(x, z, &store)
+            }
         }
     };
     let mut payload = BytesMut::new();
     MapChunkPacket { data }.encode(&mut payload)?;
     send_payload(socket, ctx, MapChunkPacket::PACKET_ID, &payload).await?;
     Ok(())
+}
+
+/// Gibt die Blockstate-ID an einer Weltposition aus dem Speicher zurück (0 = Luft/unknown).
+fn block_state_at(engine: &crate::EngineManager, x: i32, y: i32, z: i32) -> u32 {
+    let coord = ChunkCoord::from_block_pos(x, z);
+    let nbt = engine.storage().load_chunk(coord).ok().flatten();
+    let Some(nbt) = nbt else { return 0 };
+    nbt_chunk::block_state_at(&nbt, x, y, z).unwrap_or(0)
 }
 
 /// Berechnet die sichere Spawn-Position für eine übergebene Position.
@@ -944,11 +1035,13 @@ fn resolve_spawn_position(engine: &crate::EngineManager, pos: Position) -> Posit
 
     // Center-Chunk plus alle 8 Nachbarn laden für Hitbox-Prüfung über Chunk-Grenzen
     let mut columns: Vec<(ChunkCoord, nbt_chunk::Column)> = Vec::new();
+    let store = engine.block_changes();
     for dx in -1..=1 {
         for dz in -1..=1 {
             let coord = ChunkCoord::new(center.x + dx, center.z + dz);
             if let Some(nbt) = engine.storage().load_chunk(coord).ok().flatten() {
-                if let Ok(column) = nbt_chunk::Column::from_nbt(&nbt) {
+                if let Ok(mut column) = nbt_chunk::Column::from_nbt(&nbt) {
+                    store.apply_to_column(&mut column, coord.x, coord.z);
                     columns.push((coord, column));
                 }
             }
@@ -1101,12 +1194,12 @@ async fn handle_player_event(
         match &event {
             PlayerEvent::Join { uuid, .. } | PlayerEvent::Move { uuid, .. } | PlayerEvent::Leave { uuid, .. }
             | PlayerEvent::SwingArm { uuid, .. } | PlayerEvent::EntityAction { uuid, .. } => {
-                if *uuid == own_uuid {
-                    return Ok(());
-                }
+            if *uuid == own_uuid {
+                return Ok(());
             }
-            PlayerEvent::Chat { .. } => {}
         }
+        PlayerEvent::Chat { .. } | PlayerEvent::BlockBroken { .. } => {}
+    }
     }
 
     match event {
@@ -1213,6 +1306,37 @@ async fn handle_player_event(
             let chat = SystemChatPacket { content, is_action_bar: false };
             chat.encode(&mut payload)?;
             send_payload(socket, ctx, SystemChatPacket::PACKET_ID, &payload).await?;
+        }
+        PlayerEvent::BlockBroken {
+            digger_uuid,
+            position,
+            old_state,
+            new_state,
+        } => {
+            // Block Update an alle Spieler (inkl. des abbauenden Spielers).
+            let packed = pack_position(position.0, position.1, position.2);
+            let mut bu_payload = BytesMut::new();
+            BlockUpdatePacket {
+                position: packed,
+                block_id: new_state as i32,
+            }
+            .encode(&mut bu_payload)?;
+            send_payload(socket, ctx, BlockUpdatePacket::PACKET_ID, &bu_payload).await?;
+
+            // World Event (Partikel/Sound) nur an die ANDEREN Spieler.
+            if let Some(own) = ctx.own_uuid {
+                if own != digger_uuid {
+                    let mut we_payload = BytesMut::new();
+                    WorldEventPacket {
+                        effect_id: 2001,
+                        position: packed,
+                        data: old_state as i32,
+                        global: false,
+                    }
+                    .encode(&mut we_payload)?;
+                    send_payload(socket, ctx, WorldEventPacket::PACKET_ID, &we_payload).await?;
+                }
+            }
         }
         PlayerEvent::SwingArm { uuid: _, entity_id, hand: _ } => {
             // Entity Animation (0x04): 0 = Haupthand, 3 = Nebenhand

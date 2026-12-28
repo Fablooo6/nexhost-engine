@@ -37,6 +37,12 @@ pub enum PlayerEvent {
         entity_id: i32,
         action_id: i32,
     },
+    BlockBroken {
+        digger_uuid: Uuid,
+        position: (i32, i32, i32),
+        old_state: u32,
+        new_state: u32,
+    },
 }
 
 pub type EventSender = broadcast::Sender<PlayerEvent>;
@@ -53,6 +59,7 @@ pub trait EventBroadcaster: Send + Sync {
     fn send_chat(&self, uuid: Uuid, username: String, message: String) -> Result<(), broadcast::error::SendError<PlayerEvent>>;
     fn send_swing_arm(&self, uuid: Uuid, entity_id: i32, hand: i32) -> Result<(), broadcast::error::SendError<PlayerEvent>>;
     fn send_entity_action(&self, uuid: Uuid, entity_id: i32, action_id: i32) -> Result<(), broadcast::error::SendError<PlayerEvent>>;
+    fn send_block_broken(&self, digger_uuid: Uuid, position: (i32, i32, i32), old_state: u32, new_state: u32) -> Result<(), broadcast::error::SendError<PlayerEvent>>;
     fn subscribe(&self) -> EventReceiver;
 }
 
@@ -89,6 +96,10 @@ impl EventBroadcaster for EventSender {
 
     fn send_entity_action(&self, uuid: Uuid, entity_id: i32, action_id: i32) -> Result<(), broadcast::error::SendError<PlayerEvent>> {
         self.send(PlayerEvent::EntityAction { uuid, entity_id, action_id }).map(|_| ())
+    }
+
+    fn send_block_broken(&self, digger_uuid: Uuid, position: (i32, i32, i32), old_state: u32, new_state: u32) -> Result<(), broadcast::error::SendError<PlayerEvent>> {
+        self.send(PlayerEvent::BlockBroken { digger_uuid, position, old_state, new_state }).map(|_| ())
     }
 
     fn subscribe(&self) -> EventReceiver {
@@ -129,6 +140,10 @@ impl EventBroadcaster for Arc<EventSender> {
 
     fn send_entity_action(&self, uuid: Uuid, entity_id: i32, action_id: i32) -> Result<(), broadcast::error::SendError<PlayerEvent>> {
         self.send(PlayerEvent::EntityAction { uuid, entity_id, action_id }).map(|_| ())
+    }
+
+    fn send_block_broken(&self, digger_uuid: Uuid, position: (i32, i32, i32), old_state: u32, new_state: u32) -> Result<(), broadcast::error::SendError<PlayerEvent>> {
+        self.send(PlayerEvent::BlockBroken { digger_uuid, position, old_state, new_state }).map(|_| ())
     }
 
     fn subscribe(&self) -> EventReceiver {
