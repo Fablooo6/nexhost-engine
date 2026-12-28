@@ -1,14 +1,14 @@
 //! Biom-Name -> Registry-ID Mapping aus `registry_codec.nbt`.
-//! Nutzt den `fastnbt::stream::Parser`, um die verschachtelte Registry-Struktur
-//! zuverlässig zu durchlaufen.
+//! Die Datei wird via `include_bytes!` zur Compile-Zeit eingebettet und
+//! mit dem `fastnbt::stream::Parser` ausgewertet.
 
 use fastnbt::stream::{self, Value};
 use std::collections::BTreeMap;
 use std::sync::OnceLock;
-use std::fs::File;
 
-/// Pfad zur Registry-Codec-Datei (embedded im Quellbaum).
-const REGISTRY_CODEC_PATH: &str = "src/protocol/versions/v1_20_1/registry_codec.nbt";
+// Registry-Codec zur Compile-Zeit einbetten (kein Dateisystem-Zugriff zur Laufzeit).
+const REGISTRY_CODEC_BYTES: &[u8] =
+    include_bytes!("protocol/versions/v1_20_1/registry_codec.nbt");
 
 static BIOME_IDS: OnceLock<BTreeMap<String, u32>> = OnceLock::new();
 
@@ -24,11 +24,7 @@ pub fn biome_id(name: &str) -> Option<u32> {
 
 fn load_biome_ids() -> BTreeMap<String, u32> {
     let mut map = BTreeMap::new();
-    let file = match File::open(REGISTRY_CODEC_PATH) {
-        Ok(f) => f,
-        Err(_) => return map,
-    };
-    let mut parser = stream::Parser::new(file);
+    let mut parser = stream::Parser::new(REGISTRY_CODEC_BYTES);
 
     // Pfad der offenstehenden Some-Compounds (Feldnamen).
     let mut path: Vec<String> = Vec::new();

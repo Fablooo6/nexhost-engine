@@ -5,7 +5,7 @@
 use crate::biome_map;
 use crate::chunk::ChunkCoord;
 use crate::error::{EngineError, ProtocolError, Result};
-use crate::nbt_chunk::ParsedChunk;
+use crate::nbt_chunk::{ParsedChunk, ParsedSection};
 use crate::protocol::ConnectionState;
 use bytes::{Buf, BufMut, BytesMut};
 use serde::Serialize;
@@ -651,26 +651,17 @@ fn skip_nbt_payload(data: &mut BytesMut, tag: u8) -> Result<()> {
 }
 
 /// Chunk Data and Update Light (S->C, 0x24).
+/// Format laut wiki.vg / minecraft-protocol (Protocol 763, 1.20.1):
+/// i32 X, i32 Z, Heightmaps (NBT), VarInt chunkData-Laenge, dann IMMER 24 Sektionen
+/// (keine Bitmaske), VarInt 0 (Block Entities), 4 Light-BitSets, Sky/Block-Light-Arrays.
 #[derive(Debug, Clone)]
 pub struct MapChunkPacket {
     pub chunk_x: i32,
     pub chunk_z: i32,
-    /// Vor-encodierter chunkData-Buffer (Bitmask + Sektionen).
+    /// Vor-encodierter chunkData-Buffer (immer 24 Sektionen, keine Bitmaske).
     pub chunk_data: Vec<u8>,
-    /// Heightmaps als rohe NBT-Bytes (Compound).
+    /// Heightmaps als rohe NBT-Bytes (Compound, leer = 0A 00 00 00).
     pub heightmaps: Vec<u8>,
-    /// SkyLight pro Licht-Sektion (26 Werte).
-    pub sky_light: Vec<Vec<u8>>,
-    /// BlockLight pro Licht-Sektion (26 Werte).
-    pub block_light: Vec<Vec<u8>>,
-    /// SkyLight-Bitmaske pro Sektion (26 i64).
-    pub sky_light_mask: Vec<i64>,
-    /// BlockLight-Bitmaske pro Sektion (26 i64).
-    pub block_light_mask: Vec<i64>,
-    /// Leere SkyLight-Maske pro Sektion (26 i64).
-    pub empty_sky_light_mask: Vec<i64>,
-    /// Leere BlockLight-Maske pro Sektion (26 i64).
-    pub empty_block_light_mask: Vec<i64>,
 }
 
 impl MapChunkPacket {
@@ -678,26 +669,15 @@ impl MapChunkPacket {
     pub const STATE: ConnectionState = ConnectionState::Play;
 
     /// Baut ein MapChunkPacket aus geparsten Chunk-Daten.
-    /// Fehlende/unfertige Sektionen werden als Luft ausgelassen (Bitmask-Bit nicht gesetzt).
+    /// Fehlende/unfertige Sektionen werden als Luft gesendet (Block-Anzahl 0, bits=0, State-ID 0).
     pub fn from_parsed_chunk(coord: ChunkCoord, parsed: &ParsedChunk) -> Self {
         let chunk_data = encode_chunk_data(parsed);
-        // Licht-Masken: eine i64-Bitmaske pro Licht-Sektion (26), hier alle 0 (keine speziellen Masken).
-        let empty_mask: Vec<i64> = vec![0; 26];
 
         Self {
             chunk_x: coord.x,
             chunk_z: coord.z,
             chunk_data,
-            heightmaps: parsed
-                .heightmaps
-                .clone()
-                .unwrap_or_else(|| vec![0x0A, 0x00, 0x00]),
-            sky_light: opt_vec_array_to_vec(&parsed.sky_light),
-            block_light: opt_vec_array_to_vec(&parsed.block_light),
-            sky_light_mask: empty_mask.clone(),
-            block_light_mask: empty_mask.clone(),
-            empty_sky_light_mask: empty_mask.clone(),
-            empty_block_light_mask: empty_mask,
+            heightmaps: parsed.heightmaps.clone(),
         }
     }
 
@@ -707,7 +687,7 @@ impl MapChunkPacket {
         buf.put_i32(self.chunk_x);
         buf.put_i32(self.chunk_z);
 
-        // Heightmaps (NBT Compound)
+        // Heightmaps (NBT Compound, leer = 0A 00 00 00)
         buf.extend_from_slice(&self.heightmaps);
 
         // chunkData: VarInt-Laenge + Rohdaten
@@ -717,109 +697,210 @@ impl MapChunkPacket {
         // Block Entities
         write_varint(buf, 0);
 
-        // Licht-Masken (je 26 i64)
-        write_mask_array(buf, &self.sky_light_mask);
-        write_mask_array(buf, &self.block_light_mask);
-        write_mask_array(buf, &self.empty_sky_light_mask);
-        write_mask_array(buf, &self.empty_block_light_mask);
+        // 4 Light-BitSets (sky, block, empty sky, empty block): je VarInt 0 (keine Longs)
+        write_varint(buf, 0);
+        write_varint(buf, 0);
+        write_varint(buf, 0);
+        write_varint(buf, 0);
 
-        // SkyLight / BlockLight: je 26 Sektionen, VarInt-Laenge + Bytes
-        write_light_array(buf, &self.sky_light);
-        write_light_array(buf, &self.block_light);
+        // SkyLight-Arrays: VarInt 0 (keine Sektionen mit Licht)
+        write_varint(buf, 0);
+        // BlockLight-Arrays: VarInt 0 (keine Sektionen mit Licht)
+        write_varint(buf, 0);
 
         Ok(())
     }
 }
 
-/// Enkodiert den chunkData-Buffer (Bitmask + Sektionen).
-/// Gibt den Buffer zurueck (Bitmask ist bereits im Buffer enthalten).
+/// Enkodiert den chunkData-Buffer (immer 24 Sektionen, keine Bitmaske).
 fn encode_chunk_data(parsed: &ParsedChunk) -> Vec<u8> {
-    let mut bitmask: u32 = 0;
     let mut sections_data = Vec::new();
 
-    for (idx, section) in parsed.sections.iter().enumerate() {
-        if let Some(sec) = section {
-            bitmask |= 1u32 << idx;
+    for section in parsed.sections.iter() {
+        match section {
+            Some(sec) => {
+                // i16 Anzahl Nicht-Luft-Bloecke
+                let block_count: i16 = sec
+                    .block_states
+                    .iter()
+                    .filter(|&&s| s != 0)
+                    .count() as i16;
+                sections_data.extend_from_slice(&block_count.to_be_bytes());
 
-            // Block States: Palette deduplizieren ueber globale State-IDs.
-            let mut state_palette: Vec<u32> = Vec::new();
-            let mut state_index_map: Vec<u16> = vec![0; sec.palette.len()];
-            for (i, (_, _, state_id)) in sec.palette.iter().enumerate() {
-                if let Some(pos) = state_palette.iter().position(|&id| id == *state_id) {
-                    state_index_map[i] = pos as u16;
-                } else {
-                    let pos = state_palette.len() as u16;
-                    state_index_map[i] = pos;
-                    state_palette.push(*state_id);
-                }
+                // Block States
+                write_section_blocks(&mut sections_data, sec);
+
+                // Biome (64 Werte)
+                write_section_biomes(&mut sections_data, &sec.biomes);
             }
-
-            let bpi = if state_palette.len() <= 1 {
-                1
-            } else if state_palette.len() <= 16 {
-                4
-            } else if state_palette.len() <= 256 {
-                8
-            } else {
-                15
-            };
-            let mut block_data = vec![0u16; 16 * 16 * 16];
-            for (i, &pal_idx) in sec.block_states.iter().enumerate() {
-                block_data[i] = state_index_map[pal_idx as usize];
+            None => {
+                // Leere Sektion (Luft): i16 0, bits=0, State-ID 0, 0 Longs, Biome bits=0, ID 0, 0 Longs
+                sections_data.extend_from_slice(&0i16.to_be_bytes());
+                sections_data.push(0); // block bits = 0
+                write_varint_vec(&mut sections_data, 0); // State-ID 0 (air)
+                write_varint_vec(&mut sections_data, 0); // 0 Longs
+                sections_data.push(0); // biome bits = 0
+                write_varint_vec(&mut sections_data, 0); // Biome-ID 0
+                write_varint_vec(&mut sections_data, 0); // 0 Longs
             }
-            let packed_blocks = pack_bits(&block_data, bpi);
-
-            // Block States schreiben: Palette + Daten
-            write_section_palette(&mut sections_data, &state_palette);
-            sections_data.extend_from_slice(&packed_blocks);
-
-            // Biomes: Palette ueber Biom-IDs aus parsed.biomes.palette (Namen -> IDs)
-            let mut biome_ids: Vec<u32> = parsed
-                .biomes
-                .palette
-                .iter()
-                .filter_map(|name| biome_map::biome_id(name))
-                .collect();
-            biome_ids.dedup();
-            if biome_ids.is_empty() {
-                biome_ids.push(0);
-            }
-            write_section_palette(&mut sections_data, &biome_ids);
-
-            // Biome-Daten: 64 Werte (4x4x4), hier alle Index 0 (erster Palette-Eintrag)
-            let biome_bpi = if biome_ids.len() <= 1 {
-                1
-            } else if biome_ids.len() <= 16 {
-                4
-            } else if biome_ids.len() <= 256 {
-                8
-            } else {
-                15
-            };
-            let biome_data = vec![0u16; 4 * 4 * 4];
-            let packed_biomes = pack_bits(&biome_data, biome_bpi);
-            sections_data.extend_from_slice(&packed_biomes);
         }
     }
 
-    let mut buf = Vec::new();
-    write_varint_u32(&mut buf, bitmask);
-    buf.extend_from_slice(&sections_data);
-    buf
+    sections_data
 }
 
-/// Schreibt eine Palette: VarInt-Anzahl + VarInt-Eintraege.
-fn write_section_palette(buf: &mut Vec<u8>, ids: &[u32]) {
-    use crate::protocol::codec::write_varint;
-    let mut tmp = BytesMut::new();
-    write_varint(&mut tmp, ids.len() as i32);
-    for &id in ids {
-        write_varint(&mut tmp, id as i32);
+/// Schreibt die Block-States einer Sektion.
+/// Format: u8 bits, [Palette: VarInt count + entries wenn bits > 0], VarInt Longs-Anzahl, [Longs].
+fn write_section_blocks(buf: &mut Vec<u8>, sec: &ParsedSection) {
+    // Einzigartige globale State-IDs sammeln
+    let mut unique_ids: Vec<u32> = sec
+        .palette
+        .iter()
+        .map(|(_, _, id)| *id)
+        .collect();
+    unique_ids.sort();
+    unique_ids.dedup();
+
+    let n = unique_ids.len();
+    let bits = if n <= 1 {
+        0
+    } else if n > 256 {
+        15
+    } else {
+        let needed = (n as f64).log2().ceil() as usize;
+        needed.max(4)
+    };
+
+    buf.push(bits as u8);
+
+    if bits == 0 {
+        // Ein einziger Wert: VarInt State-ID, 0 Longs
+        let id = unique_ids.first().copied().unwrap_or(0);
+        write_varint_vec(buf, id as i32);
+        write_varint_vec(buf, 0);
+    } else if bits == 15 {
+        // Mehr als 256 einzigartige States: keine Palette, globale IDs direkt (15 bits pro Eintrag)
+        write_section_blocks_direct(buf, sec);
+    } else {
+        // Indirekt: Palette + gepackte Indizes
+        write_varint_vec(buf, unique_ids.len() as i32);
+        for &id in &unique_ids {
+            write_varint_vec(buf, id as i32);
+        }
+        write_section_blocks_indirect(buf, sec, &unique_ids, bits);
     }
-    buf.extend_from_slice(&tmp);
 }
 
-/// Packt u16-Indizes bitweise in Bytes (Minecraft 1.16+ Packing mit Padding pro 64-Bit-Wort).
+/// Schreibt Block-Daten indirekt (Palette-Indizes, gepackt mit `bits` Bits pro Eintrag).
+fn write_section_blocks_indirect(
+    buf: &mut Vec<u8>,
+    sec: &ParsedSection,
+    unique_ids: &[u32],
+    bits: usize,
+) {
+    // Mappe jeden alten Palette-Index auf einen neuen Index in unique_ids
+    let mut index_map: Vec<u16> = vec![0; sec.palette.len()];
+    for (i, (_, _, old_id)) in sec.palette.iter().enumerate() {
+        if let Some(pos) = unique_ids.iter().position(|&id| id == *old_id) {
+            index_map[i] = pos as u16;
+        }
+    }
+
+    // Baue Daten-Array mit neuen Indizes
+    let mut data = vec![0u16; 16 * 16 * 16];
+    for (i, &old_idx) in sec.block_states.iter().enumerate() {
+        data[i] = index_map[old_idx as usize];
+    }
+
+    let packed = pack_bits(&data, bits);
+    write_varint_vec(buf, packed.len() as i32 / 8); // Longs-Anzahl
+    buf.extend_from_slice(&packed);
+}
+
+/// Schreibt Block-Daten direkt (globale State-IDs, 15 Bits pro Eintrag, keine Palette).
+fn write_section_blocks_direct(buf: &mut Vec<u8>, sec: &ParsedSection) {
+    // Jeder block_states-Eintrag ist ein Index in palette; die globale ID ist palette[idx].2
+    let mut data = vec![0u16; 16 * 16 * 16];
+    for (i, &idx) in sec.block_states.iter().enumerate() {
+        data[i] = sec.palette[idx as usize].2 as u16;
+    }
+
+    let packed = pack_bits(&data, 15);
+    write_varint_vec(buf, (packed.len() / 8) as i32);
+    buf.extend_from_slice(&packed);
+}
+
+/// Schreibt die Biome einer Sektion (64 Werte).
+/// Format: u8 bits, [Palette: VarInt count + entries wenn bits > 0], VarInt Longs-Anzahl, [Longs].
+fn write_section_biomes(buf: &mut Vec<u8>, biomes: &crate::nbt_chunk::ParsedSectionBiomes) {
+    // Einzigartige Biome-IDs sammeln
+    let mut unique_ids: Vec<u32> = biomes
+        .palette
+        .iter()
+        .filter_map(|name| biome_map::biome_id(name))
+        .collect();
+    unique_ids.sort();
+    unique_ids.dedup();
+
+    let n = unique_ids.len();
+    let bits = if n <= 1 {
+        0
+    } else if n > 8 {
+        6
+    } else {
+        (n as f64).log2().ceil() as usize
+    };
+
+    buf.push(bits as u8);
+
+    if bits == 0 {
+        let id = unique_ids.first().copied().unwrap_or(0);
+        write_varint_vec(buf, id as i32);
+        write_varint_vec(buf, 0);
+    } else if bits == 6 {
+        // Mehr als 8 einzigartige Biome: keine Palette, globale IDs direkt (6 bits pro Eintrag)
+        // Daten: 64 Werte, jeder ist entweder ein Palette-Index oder globale ID
+        // Da wir keine Palette haben, mappen wir Biome-Namen auf globale IDs
+        let mut data = vec![0u16; 64];
+        for (i, name) in biomes.palette.iter().enumerate() {
+            if i < 64 {
+                if let Some(id) = biome_map::biome_id(name) {
+                    data[i] = id as u16;
+                }
+            }
+        }
+        // Alle restlichen Werte auf 0 (erste Biome-ID oder 0)
+        let default_id = unique_ids.first().copied().unwrap_or(0) as u16;
+        for v in data.iter_mut().skip(biomes.palette.len().min(64)) {
+            *v = default_id;
+        }
+        let packed = pack_bits(&data, bits);
+        write_varint_vec(buf, packed.len() as i32 / 8);
+        buf.extend_from_slice(&packed);
+    } else {
+        // Indirekt: Palette + gepackte Indizes
+        write_varint_vec(buf, unique_ids.len() as i32);
+        for &id in &unique_ids {
+            write_varint_vec(buf, id as i32);
+        }
+        // Daten: 64 Werte, jeder ist ein Index in unique_ids (oder 0 wenn keine Biome-Daten)
+        let mut data = vec![0u16; 64];
+        for (i, name) in biomes.palette.iter().enumerate() {
+            if i < 64 {
+                if let Some(pos) = unique_ids.iter().position(|&id| {
+                    id == biome_map::biome_id(name).unwrap_or(0)
+                }) {
+                    data[i] = pos as u16;
+                }
+            }
+        }
+        let packed = pack_bits(&data, bits);
+        write_varint_vec(buf, packed.len() as i32 / 8);
+        buf.extend_from_slice(&packed);
+    }
+}
+
+/// Packt u16-Indizes bitweise in Bytes (Minecraft Packing mit Padding pro 64-Bit-Wort).
 fn pack_bits(indices: &[u16], bits_per_item: usize) -> Vec<u8> {
     if bits_per_item == 0 {
         return Vec::new();
@@ -843,32 +924,15 @@ fn pack_bits(indices: &[u16], bits_per_item: usize) -> Vec<u8> {
     out
 }
 
-fn write_varint_u32(buf: &mut Vec<u8>, value: u32) {
-    use crate::protocol::codec::write_varint;
-    let mut tmp = BytesMut::new();
-    write_varint(&mut tmp, value as i32);
-    buf.extend_from_slice(&tmp);
-}
-
-/// Wandelt [Option<Vec<u8>>; 26] in Vec<Vec<u8>> um (None -> leerer Vektor).
-fn opt_vec_array_to_vec(arr: &[Option<Vec<u8>>; 26]) -> Vec<Vec<u8>> {
-    arr.iter().map(|o| o.clone().unwrap_or_default()).collect()
-}
-
-fn write_mask_array(buf: &mut BytesMut, masks: &[i64]) {
-    use crate::protocol::codec::write_varint;
-    write_varint(buf, masks.len() as i32);
-    for &m in masks {
-        buf.put_i64(m);
-    }
-}
-
-fn write_light_array(buf: &mut BytesMut, lights: &[Vec<u8>]) {
-    use crate::protocol::codec::write_varint;
-    write_varint(buf, lights.len() as i32);
-    for section in lights {
-        write_varint(buf, section.len() as i32);
-        buf.extend_from_slice(section);
+/// Schreibt einen VarInt in einen Vec<u8>.
+fn write_varint_vec(buf: &mut Vec<u8>, mut value: i32) {
+    loop {
+        if (value & !0x7F) == 0 {
+            buf.push(value as u8);
+            return;
+        }
+        buf.push((value & 0x7F | 0x80) as u8);
+        value >>= 7;
     }
 }
 

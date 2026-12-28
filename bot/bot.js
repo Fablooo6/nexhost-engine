@@ -78,9 +78,10 @@ client.on('kick_disconnect', (packet) => {
 
 // Handle incoming packets for debugging
 client.on('packet', (data, meta) => {
-  const interesting = ['player_info', 'named_entity_spawn', 'entity_teleport',
-    'entity_head_rotation', 'entity_destroy', 'player_remove', 'entity_metadata',
-    'join_game', 'login', 'disconnect', 'kick_disconnect', 'animation', 'entity_metadata'];
+const interesting = ['player_info', 'named_entity_spawn', 'entity_teleport',
+  'entity_head_rotation', 'entity_destroy', 'player_remove', 'entity_metadata',
+  'join_game', 'login', 'disconnect', 'kick_disconnect', 'animation', 'entity_metadata',
+  'map_chunk', 'spawn_position', 'player_position_and_look'];
   if (interesting.includes(meta.name)) {
     console.log(`Received ${meta.name}:`, JSON.stringify(data, null, 2));
   } else if (meta.name) {
