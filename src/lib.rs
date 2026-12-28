@@ -5,9 +5,12 @@
 
 pub mod authentication;
 pub mod block;
+pub mod block_state_map;
+pub mod biome_map;
 pub mod chunk;
 pub mod error;
 pub mod network;
+pub mod nbt_chunk;
 pub mod player;
 pub mod protocol;
 pub mod storage;

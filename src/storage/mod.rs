@@ -5,6 +5,7 @@
 use crate::chunk::ChunkCoord;
 use crate::error::Result;
 use flate2::read::GzDecoder;
+use serde::Deserialize;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -175,6 +176,33 @@ impl StorageManager {
     pub fn world_path(&self) -> &Path {
         &self.world_path
     }
+}
+
+/// Liest den Spawnpunkt aus `level.dat` (gzip-komprimiertes NBT: `Data.SpawnX/Y/Z`).
+/// Gibt None zurueck, wenn die Datei fehlt oder nicht parsebar ist.
+pub fn read_spawn_point(world_path: &Path) -> Option<(i32, i32, i32)> {
+    let path = world_path.join("level.dat");
+    let file = File::open(&path).ok()?;
+    let mut decoder = GzDecoder::new(file);
+    let mut decompressed = Vec::new();
+    decoder.read_to_end(&mut decompressed).ok()?;
+
+    #[derive(Deserialize, Debug)]
+    #[serde(rename_all = "PascalCase")]
+    struct LevelDat {
+        data: LevelData,
+    }
+
+    #[derive(Deserialize, Debug)]
+    #[serde(rename_all = "PascalCase")]
+    struct LevelData {
+        spawn_x: i32,
+        spawn_y: i32,
+        spawn_z: i32,
+    }
+
+    let level: LevelDat = fastnbt::de::from_bytes(&decompressed).ok()?;
+    Some((level.data.spawn_x, level.data.spawn_y, level.data.spawn_z))
 }
 
 #[cfg(test)]

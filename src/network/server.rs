@@ -7,6 +7,7 @@ use crate::authentication::{
 use crate::chunk::ChunkCoord;
 use crate::error::{ConnectionState, EngineError, Result};
 use crate::network::events::{EventBroadcaster, PlayerEvent};
+use crate::nbt_chunk;
 use crate::player::Position;
 use crate::protocol::codec;
 use crate::protocol::versions::v1_20_1::packets::{
@@ -724,8 +725,21 @@ async fn send_chunks_around(
     for x in center.x - vd..=center.x + vd {
         for z in center.z - vd..=center.z + vd {
             if ctx.sent_chunks.insert((x, z)) {
+                let coord = ChunkCoord::new(x, z);
+                // Chunk aus der Welt laden (nur Lesen). Bei Fehlern/fehlendem Chunk als Luft.
+                let parsed = {
+                    let mut storage = engine.storage();
+                    match storage.load_chunk(coord) {
+                        Ok(Some(nbt)) => match nbt_chunk::parse_chunk_nbt(coord, &nbt) {
+                            Ok(p) => p,
+                            Err(_) => nbt_chunk::air_chunk(coord),
+                        },
+                        _ => nbt_chunk::air_chunk(coord),
+                    }
+                }; // Storage-Guard wird hier sofort wieder fallengelassen
+
                 let mut payload = BytesMut::new();
-                MapChunkPacket { chunk_x: x, chunk_z: z }.encode(&mut payload)?;
+                MapChunkPacket::from_parsed_chunk(coord, &parsed).encode(&mut payload)?;
                 send_payload(socket, ctx, MapChunkPacket::PACKET_ID, &payload).await?;
             }
         }
