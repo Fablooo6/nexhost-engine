@@ -213,17 +213,12 @@ async fn handle_connection(
                     send_existing_players(&mut socket, &mut ctx, &engine).await?;
                     
                     // Broadcast join to other players
-                    let spawn_pos = {
-                        let world_mgr = engine.world_manager();
-                        world_mgr.get_spawn_position()
-                    };
-                    let position = Position {
-                        x: spawn_pos.x,
-                        y: spawn_pos.y,
-                        z: spawn_pos.z,
-                        yaw: 0.0,
-                        pitch: 0.0,
-                        on_ground: true,
+                    let position = {
+                        let player_mgr = engine.player_manager();
+                        player_mgr
+                            .get_player(&ctx.own_uuid.unwrap())
+                            .map(|p| p.position)
+                            .unwrap_or_default()
                     };
                     if let (Some(uuid), Some(username), Some(entity_id)) = (
                         ctx.own_uuid,
@@ -300,6 +295,21 @@ fn cleanup_connection(ctx: &ConnectionCtx, engine: &EngineManager) {
                 .unwrap_or(false)
         };
         if should_remove {
+            // Letzte Position speichern (auch bei Abbruch oder Fehlern).
+            let last_pos = {
+                let pm = engine.player_manager();
+                pm.get_player(&uuid).map(|p| p.position)
+            };
+            if let Some(pos) = last_pos {
+                let mut player_state = engine.player_state();
+                player_state.set_position(&uuid, &pos);
+                if let Err(e) = player_state.save() {
+                    warn!(
+                        "Spielerposition für {} konnte nicht gespeichert werden: {}",
+                        uuid, e
+                    );
+                }
+            }
             engine.player_manager().remove_player(&uuid);
         }
         let _ = engine.event_tx().send_leave(uuid, own_entity_id);
@@ -312,6 +322,18 @@ fn cleanup_connection(ctx: &ConnectionCtx, engine: &EngineManager) {
 /// Wandelt einen Winkel in Grad (0..360) in ein Minecraft-Byte (0..255) um.
 fn angle_to_byte(deg: f32) -> u8 {
     (deg.rem_euclid(360.0) * 256.0 / 360.0) as u8
+}
+
+/// Deterministische Offline-Spieler-UUID (stabil pro Username), sodass ein
+/// erneut joinnender Offline-Client seine gespeicherte Position wiederbekommt.
+fn offline_player_uuid(username: &str) -> Uuid {
+    use sha1::{Digest, Sha1};
+    let digest = Sha1::digest(format!("OfflinePlayer:{username}").as_bytes());
+    let mut bytes = [0u8; 16];
+    bytes.copy_from_slice(&digest[..16]);
+    bytes[6] = (bytes[6] & 0x0F) | 0x50; // Version 5 (SHA-1 basiert)
+    bytes[8] = (bytes[8] & 0x3F) | 0x80; // RFC 4122-Variante
+    Uuid::from_bytes(bytes)
 }
 
 /// Verarbeitet ein einzelnes Paket basierend auf dem Verbindungszustand.
@@ -458,7 +480,7 @@ async fn handle_packet(
                                     "Mojang-Prüfung fehlgeschlagen für {} (Loopback), erlaube offline-join: {}",
                                     username, e
                                 );
-                                (Uuid::new_v4(), username.clone(), Vec::new(), false)
+                                (offline_player_uuid(&username), username.clone(), Vec::new(), false)
                             }
                             Err(e) => {
                                 let reason = format!(
@@ -516,7 +538,7 @@ async fn handle_packet(
                     let mut success_payload = BytesMut::new();
                     let success = LoginSuccessPacket {
                         uuid: player_uuid,
-                        username: player_username,
+                        username: player_username.clone(),
                         properties: player_properties,
                     };
                     success.encode(&mut success_payload)?;
@@ -534,8 +556,54 @@ async fn handle_packet(
                     ctx.protocol_state = ConnectionState::Play;
                     ctx.entity_id = Some(player_entity_id);
 
+                    // Letzte gespeicherte Position laden, sonst Weltspawn.
+                    // Sicheren Spawn berechnen (fester Block an Füßen/Kopf → nach oben).
+                    let world_spawn = {
+                        let world_mgr = engine.world_manager();
+                        world_mgr.get_spawn_position()
+                    };
+                    let spawn_pos = resolve_spawn_position(engine, world_spawn);
+                    let stored_pos = {
+                        let player_state = engine.player_state();
+                        player_state.position(&player_uuid)
+                    };
+                    let actual_pos = match stored_pos {
+                        Some(stored) => resolve_spawn_position(engine, stored),
+                        None => spawn_pos,
+                    };
+
+                    match &stored_pos {
+                        Some(p) => info!(
+                            "Spieler {} geladene Position: x={:.1} y={:.1} z={:.1} yaw={:.1} pitch={:.1}",
+                            player_username, p.x, p.y, p.z, p.yaw, p.pitch
+                        ),
+                        None => info!(
+                            "Spieler {} keine gespeicherte Position, verwende Weltspawn",
+                            player_username
+                        ),
+                    }
+                    info!(
+                        "Spieler {} tatsaechliche Spawn-Position: x={:.1} y={:.1} z={:.1} yaw={:.1} pitch={:.1}",
+                        player_username,
+                        actual_pos.x,
+                        actual_pos.y,
+                        actual_pos.z,
+                        actual_pos.yaw,
+                        actual_pos.pitch
+                    );
+
+                    // Position im PlayerManager merken (wird beim Trennen gespeichert).
+                    {
+                        let mut player_mgr = engine.player_manager();
+                        let _ = player_mgr.update_position(&player_uuid, actual_pos);
+                    }
+                    ctx.current_chunk = Some(ChunkCoord::from_block_pos(
+                        actual_pos.x as i32,
+                        actual_pos.z as i32,
+                    ));
+
                     // Initiale Play-Pakete senden (JoinGame, SpawnPosition, PlayerPositionAndLook)
-                    send_initial_play_packets(socket, ctx, &engine).await?;
+                    send_initial_play_packets(socket, ctx, &engine, spawn_pos, actual_pos).await?;
                 }
                 _ => {}
             }
@@ -640,6 +708,8 @@ async fn send_initial_play_packets(
     socket: &mut tokio::net::TcpStream,
     ctx: &mut ConnectionCtx,
     engine: &crate::EngineManager,
+    spawn_pos: Position,
+    player_pos: Position,
 ) -> Result<()> {
     use crate::protocol::versions::v1_20_1::packets::{JoinGamePacket, SpawnPositionPacket, PlayerPositionAndLookPacket};
     use bytes::BytesMut;
@@ -657,10 +727,6 @@ async fn send_initial_play_packets(
     info!("JoinGame sent successfully");
 
     // Spawn-Position kopieren (Guard sofort droppen)
-    let spawn_pos = {
-        let world_mgr = engine.world_manager();
-        world_mgr.get_spawn_position()
-    };
     info!("Spawn position: x={} y={} z={}", spawn_pos.x, spawn_pos.y, spawn_pos.z);
 
     // SpawnPosition senden (S→C, Play)
@@ -679,11 +745,11 @@ async fn send_initial_play_packets(
     ctx.pending_teleport_id = Some(teleport_id);
     let mut position_payload = BytesMut::new();
     let position = PlayerPositionAndLookPacket {
-        x: spawn_pos.x,
-        y: spawn_pos.y,
-        z: spawn_pos.z,
-        yaw: 0.0,
-        pitch: 0.0,
+        x: player_pos.x,
+        y: player_pos.y,
+        z: player_pos.z,
+        yaw: player_pos.yaw,
+        pitch: player_pos.pitch,
         flags: 0,
         teleport_id,
     };
@@ -696,9 +762,35 @@ async fn send_initial_play_packets(
     )
     .await?;
 
-    let chunk = ChunkCoord::from_block_pos(spawn_pos.x as i32, spawn_pos.z as i32);
+    let chunk = ChunkCoord::from_block_pos(player_pos.x as i32, player_pos.z as i32);
     ctx.current_chunk = Some(chunk);
     send_chunks_around(socket, ctx, engine).await
+}
+
+/// Berechnet die sichere Spawn-Position für eine übergebene Position.
+/// Liest die Chunk-Daten via StorageManager und nbt_chunk. Liegt an den Füßen
+/// oder am Kopf ein fester Block, wird nach oben gegangen, bis unter den Füßen
+/// ein fester Block und darüber zwei Luftblöcke frei sind.
+fn resolve_spawn_position(engine: &crate::EngineManager, pos: Position) -> Position {
+    let center = ChunkCoord::from_block_pos(pos.x.floor() as i32, pos.z.floor() as i32);
+    let nbt = match engine.storage().load_chunk(center).ok().flatten() {
+        Some(nbt) => nbt,
+        None => return pos,
+    };
+    let safe_y = nbt_chunk::safe_spawn_y(
+        &nbt,
+        pos.x.floor() as i32,
+        pos.y.floor() as i32,
+        pos.z.floor() as i32,
+    );
+    Position {
+        x: pos.x,
+        y: safe_y as f64,
+        z: pos.z,
+        yaw: pos.yaw,
+        pitch: pos.pitch,
+        on_ground: true,
+    }
 }
 
 /// Sendet Center-Chunk und alle noch nicht gesendeten Chunks im Umkreis.

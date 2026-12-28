@@ -137,6 +137,20 @@ struct Column {
 }
 
 impl Column {
+    /// Gibt die Blockstate-ID an absoluter Weltposition (x, y, z) zurück.
+    /// None, wenn die Position außerhalb der gespeicherten Sektionen liegt.
+    pub fn block_state_id_at(&self, x: i32, y: i32, z: i32) -> Option<u32> {
+        let section_y = y.div_euclid(16);
+        let section_index = section_y - i32::from(MIN_SECTION);
+        let Ok(section_index) = usize::try_from(section_index) else { return None };
+        let section = self.sections.get(section_index)?;
+        let local_y = y.rem_euclid(16) as usize;
+        let lx = x.rem_euclid(16) as usize;
+        let lz = z.rem_euclid(16) as usize;
+        let index = (local_y << 8) | (lz << 4) | lx;
+        section.blocks.get(index).copied()
+    }
+
     fn air() -> Self {
         let plains = biome_id("minecraft:plains").unwrap_or(0);
         Self {
@@ -287,6 +301,51 @@ pub fn encode_flat_chunk(x: i32, z: i32) -> Vec<u8> {
         section.blocks = vec![1; 4096];
     }
     column.encode(x, z)
+}
+
+/// Gibt die Blockstate-ID an absoluter Weltposition (x, y, z) aus dem Chunk-NBT zurück.
+pub fn block_state_at(nbt: &[u8], x: i32, y: i32, z: i32) -> Option<u32> {
+    let column = Column::from_nbt(nbt).ok()?;
+    column.block_state_id_at(x, y, z)
+}
+
+/// Gibt true zurück, wenn die Blockstate-ID Luft repräsentiert
+/// (air / void_air / cave_air).
+pub fn is_air_block_state(id: u32) -> bool {
+    id == 0 || Some(id) == *VOID_AIR || Some(id) == *CAVE_AIR
+}
+
+fn is_solid_at(column: &Column, x: i32, y: i32, z: i32) -> bool {
+    let id = match column.block_state_id_at(x, y, z) {
+        Some(id) => id,
+        None => return false, // außerhalb der Welt = Luft
+    };
+    !is_air_block_state(id)
+}
+
+/// Berechnet eine sichere Spawn-Y. Liegt an den Füßen (y) oder am Kopf (y+1)
+/// ein fester Block, wird so lange nach oben gegangen, bis unter den Füßen ein
+/// fester Block und darüber zwei Luftblöcke frei sind.
+pub fn safe_spawn_y(nbt: &[u8], x: i32, mut y: i32, z: i32) -> i32 {
+    let column = match Column::from_nbt(nbt) {
+        Ok(c) => c,
+        Err(_) => return y,
+    };
+    let mut iterations = 0;
+    loop {
+        iterations += 1;
+        if iterations > 1024 {
+            return y;
+        }
+        if is_solid_at(&column, x, y, z) || is_solid_at(&column, x, y + 1, z) {
+            y += 1;
+            continue;
+        }
+        if is_solid_at(&column, x, y - 1, z) {
+            return y;
+        }
+        y -= 1;
+    }
 }
 
 #[cfg(test)]

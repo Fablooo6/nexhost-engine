@@ -22,12 +22,18 @@ client.on('connect', () => {
   console.log('Connected to server');
 });
 
+process.on('SIGINT', () => {
+  console.log('Beende Bot...');
+  client.end();
+  process.exit(0);
+});
+
 // minecraft-protocol kennt kein 'spawn'-Ereignis: auf das Positionspaket reagieren
 let timer;
 client.on('position', (p) => {
   client.write('teleport_confirm', { teleportId: p.teleportId });
   console.log('Spawned, starte Kreislauf');
-  console.log('Spawn-Position: x=%.1f y=%.1f z=%.1f', p.x, p.y, p.z);
+  console.log(`Spawn-Position: x=${p.x.toFixed(1)} y=${p.y.toFixed(1)} z=${p.z.toFixed(1)} yaw=${p.yaw.toFixed(1)} pitch=${p.pitch.toFixed(1)}`);
   spawnX = p.x;
   spawnY = p.y;
   spawnZ = p.z;
@@ -56,14 +62,18 @@ client.on('position', (p) => {
   timer = setInterval(() => {
     angle += 0.05;
     const yaw = (angle * 180 / Math.PI);
+    const x = 0.5 + 3 * Math.cos(angle);
+    const y = 64;
+    const z = 0.5 + 3 * Math.sin(angle);
     client.write('position_look', {
-      x: 0.5 + 3 * Math.cos(angle),
-      y: 64,
-      z: 0.5 + 3 * Math.sin(angle),
+      x: x,
+      y: y,
+      z: z,
       yaw: yaw,
       pitch: 0,
       onGround: true
     });
+    console.log(`Position: x=${x.toFixed(1)} y=${y.toFixed(1)} z=${z.toFixed(1)} yaw=${yaw.toFixed(1)}`);
   }, 50);
 
   // Alle 2s schlagen (arm_animation)

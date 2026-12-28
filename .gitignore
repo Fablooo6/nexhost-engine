@@ -28,3 +28,6 @@ server.log
 .kilo/sessions/
 # Weltlader / server world
 world/
+
+# Spieler-Positionspersistenz
+nexhost_players.json

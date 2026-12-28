@@ -12,6 +12,7 @@ pub mod error;
 pub mod network;
 pub mod nbt_chunk;
 pub mod player;
+pub mod player_state;
 pub mod protocol;
 pub mod storage;
 pub mod world;
@@ -19,6 +20,7 @@ pub mod world;
 use crate::authentication::Authenticator;
 use crate::network::events::{create_event_channel, EventSender};
 use crate::player::PlayerManager;
+use crate::player_state::PlayerStateStore;
 use crate::storage::StorageManager;
 use crate::world::WorldManager;
 use std::sync::Arc;
@@ -66,6 +68,7 @@ pub struct EngineManager {
     status: parking_lot::Mutex<EngineStatus>,
     authenticator: std::sync::Mutex<Option<Authenticator>>,
     player_manager: std::sync::Mutex<PlayerManager>,
+    player_state: std::sync::Mutex<PlayerStateStore>,
     world_manager: parking_lot::Mutex<WorldManager>,
     storage: parking_lot::Mutex<StorageManager>,
     event_tx: Arc<EventSender>,
@@ -76,6 +79,9 @@ impl EngineManager {
         info!("Initializing NexHost Engine (protocol {})", config.protocol_version);
         let world_manager = WorldManager::new(config.view_distance);
         let storage = StorageManager::new(&config.world_path);
+        let player_state_path = std::env::current_dir()
+            .unwrap_or_default()
+            .join("nexhost_players.json");
         let (event_tx, _) = create_event_channel();
         Self {
             status: parking_lot::Mutex::new(EngineStatus {
@@ -88,6 +94,7 @@ impl EngineManager {
             config,
             authenticator: std::sync::Mutex::new(None),
             player_manager: std::sync::Mutex::new(PlayerManager::new()),
+            player_state: std::sync::Mutex::new(PlayerStateStore::load(player_state_path)),
             world_manager: parking_lot::Mutex::new(world_manager),
             storage: parking_lot::Mutex::new(storage),
             event_tx: Arc::new(event_tx),
@@ -116,6 +123,10 @@ impl EngineManager {
 
     pub fn player_manager(&self) -> std::sync::MutexGuard<'_, PlayerManager> {
         self.player_manager.lock().unwrap()
+    }
+
+    pub fn player_state(&self) -> std::sync::MutexGuard<'_, PlayerStateStore> {
+        self.player_state.lock().unwrap()
     }
 
     pub fn world_manager(&self) -> parking_lot::MutexGuard<'_, WorldManager> {
