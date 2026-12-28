@@ -13,6 +13,10 @@ const client = minecraft.createClient({
 let angle = 0;
 let sneaking = false;
 let myEntityId = null;
+let spawnX = 0.5;
+let spawnY = 64;
+let spawnZ = 0.5;
+let chunkDataMap = new Map(); // key: "x,z" -> Buffer
 
 client.on('connect', () => {
   console.log('Connected to server');
@@ -23,6 +27,29 @@ let timer;
 client.on('position', (p) => {
   client.write('teleport_confirm', { teleportId: p.teleportId });
   console.log('Spawned, starte Kreislauf');
+  console.log('Spawn-Position: x=%.1f y=%.1f z=%.1f', p.x, p.y, p.z);
+  spawnX = p.x;
+  spawnY = p.y;
+  spawnZ = p.z;
+
+  // Pruefen ob unter dem Spawn ein Block ist (aus den empfangenen Chunk-Daten)
+  const cx = Math.floor(spawnX / 16);
+  const cz = Math.floor(spawnZ / 16);
+  const key = `${cx},${cz}`;
+  const chunkData = chunkDataMap.get(key);
+  if (chunkData) {
+    const hasNonZero = chunkData.some(b => b !== 0);
+    console.log('Chunk-Daten fuer Spawn-Chunk (%d,%d): empfangen, Laenge=%d, enthaelt-Nicht-Null=%s',
+      cx, cz, chunkData.length, hasNonZero);
+    if (hasNonZero) {
+      console.log('INFO: Unter dem Spawn befindet sich ein Block (Chunk-Daten enthalten Nicht-Luft).');
+    } else {
+      console.log('WARNUNG: Spawn-Chunk scheint leer/luftig zu sein (alle Chunk-Daten Bytes sind 0).');
+    }
+  } else {
+    console.log('WARNUNG: Keine Chunk-Daten fuer Spawn-Chunk (%d,%d) empfangen.', cx, cz);
+  }
+
   clearInterval(timer);
 
   // Position+Look alle 50ms, mit Blick in Laufrichtung
@@ -84,6 +111,13 @@ const interesting = ['player_info', 'named_entity_spawn', 'entity_teleport',
   'map_chunk', 'spawn_position', 'player_position_and_look'];
   if (interesting.includes(meta.name)) {
     console.log(`Received ${meta.name}:`, JSON.stringify(data, null, 2));
+    // Chunk-Daten fuer Block-Pruefung sammeln
+    if (meta.name === 'map_chunk' && data.chunkData && data.chunkData.data) {
+      const key = `${data.x},${data.z}`;
+      const buf = Buffer.from(data.chunkData.data);
+      chunkDataMap.set(key, buf);
+      console.log(`  -> Chunk-Daten gespeichert fuer ${key} (${buf.length} Bytes)`);
+    }
   } else if (meta.name) {
     console.warn(`Parser: unbekanntes Paket ${meta.name}`);
   }
