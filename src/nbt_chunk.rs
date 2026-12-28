@@ -1,6 +1,7 @@
 //! NBT-Chunk-Parser (Anvil, 1.20.1).
 //! Parst die rohen NBT-Bytes von `StorageManager::load_chunk` mit
-//! `fastnbt::from_bytes` + serde (primär) bzw. `fastnbt::stream::Parser` (Fallback).
+//! `fastnbt::stream::Parser` (fastnbt 0.8 kann verschachtelte NBT nicht per
+//! `from_bytes` + serde, deshalb Stream-Parser).
 //! Liest nie, schreibt nie.
 //!
 //! 1.20.1 Format: Root-Level (kein "Level"-Wrapper):
@@ -10,7 +11,6 @@
 //!   biomes { palette [String], data [IntArray] }, SkyLight [ByteArray], BlockLight [ByteArray]
 
 use fastnbt::stream::{self, Value};
-use serde::Deserialize;
 use std::collections::BTreeMap;
 use std::io::Read;
 
@@ -77,173 +77,9 @@ fn biome_bits(n: usize) -> usize {
     }
 }
 
-/// Serde-Strukturen exakt wie vorgegeben, ohne rename_all auf Feldebene,
-/// aber mit rename_all = "PascalCase" damit fastnbt die NBT-Felder findet.
-/// `fastnbt::LongArray`/`ByteArray`/`Value` existieren in fastnbt 0.8 nicht;
-/// `deserialize_bytes` liefert für alle Array-Tags (Byte/Int/Long) die Rohbytes
-/// als `Vec<u8>`, die manuell entpackt werden.
-#[derive(Deserialize, Debug)]
-#[serde(rename_all = "PascalCase")]
-struct NbtChunk {
-    status: String,
-    sections: Vec<NbtSection>,
-    #[serde(default)]
-    heightmaps: Option<Vec<u8>>,
-}
-
-#[derive(Deserialize, Debug)]
-#[serde(rename_all = "PascalCase")]
-struct NbtSection {
-    y: i8,
-    block_states: Option<NbtBlocks>,
-    biomes: Option<NbtBiomes>,
-    skylight: Option<Vec<u8>>,
-    blocklight: Option<Vec<u8>>,
-}
-
-#[derive(Deserialize, Debug)]
-#[serde(rename_all = "PascalCase")]
-struct NbtBlocks {
-    palette: Vec<NbtBlockEntry>,
-    data: Option<Vec<u8>>,
-}
-
-#[derive(Deserialize, Debug)]
-#[serde(rename_all = "PascalCase")]
-struct NbtBlockEntry {
-    name: String,
-    #[serde(default)]
-    properties: BTreeMap<String, String>,
-}
-
-#[derive(Deserialize, Debug)]
-#[serde(rename_all = "PascalCase")]
-struct NbtBiomes {
-    palette: Vec<String>,
-    data: Option<Vec<u8>>,
-}
-
-/// Wandelt einen serde-deserialisierten `NbtChunk` in ein `ParsedChunk` um.
-fn build_parsed_chunk(coord: ChunkCoord, chunk: NbtChunk) -> ParsedChunk {
-    let mut sections: [Option<ParsedSection>; SECTION_COUNT] =
-        std::array::from_fn(|_| None);
-
-    for sec in chunk.sections {
-        let idx = (sec.y as isize - SECTION_Y_MIN as isize) as usize;
-        if idx < SECTION_COUNT {
-            let palette: Vec<(String, BTreeMap<String, String>, u32)> =
-                match &sec.block_states {
-                    Some(bs) => bs
-                        .palette
-                        .iter()
-                        .map(|entry| {
-                            let state_id = block_state_map::block_state_id(
-                                &entry.name,
-                                &entry.properties,
-                            )
-                            .or_else(|| block_state_map::block_default_state_id(&entry.name))
-                            .unwrap_or(0);
-                            (
-                                entry.name.clone(),
-                                entry.properties.clone(),
-                                state_id,
-                            )
-                        })
-                        .collect(),
-                    None => Vec::new(),
-                };
-
-            let block_states = match &sec.block_states {
-                Some(bs) => {
-                    let n = palette.len();
-                    let bits = block_bits(n);
-                    if bits == 0 {
-                        vec![0u16; BLOCKS_PER_SECTION]
-                    } else {
-                        let bytes = bs.data.as_deref().unwrap_or(&[]);
-                        let longs: Vec<i64> = bytes
-                            .chunks_exact(8)
-                            .map(|chunk| {
-                                let mut arr = [0u8; 8];
-                                arr.copy_from_slice(chunk);
-                                i64::from_be_bytes(arr)
-                            })
-                            .collect();
-                        let mut buf = vec![0u16; BLOCKS_PER_SECTION];
-                        unpack_packed_bits(&longs, bits, &mut buf);
-                        buf
-                    }
-                }
-                None => vec![0u16; BLOCKS_PER_SECTION],
-            };
-
-            let biomes = match &sec.biomes {
-                Some(b) => {
-                    let n = b.palette.len();
-                    let bits = biome_bits(n);
-                    let data: Vec<u32> = if bits == 0 {
-                        vec![0; BIOMES_PER_SECTION]
-                    } else {
-                        let bytes = b.data.as_deref().unwrap_or(&[]);
-                        let ints: Vec<i32> = bytes
-                            .chunks_exact(4)
-                            .map(|chunk| {
-                                let mut arr = [0u8; 4];
-                                arr.copy_from_slice(chunk);
-                                i32::from_be_bytes(arr)
-                            })
-                            .collect();
-                        let mut buf = vec![0u16; BIOMES_PER_SECTION];
-                        unpack_packed_bits_int(&ints, bits, &mut buf);
-                        buf.iter().map(|&v| v as u32).collect()
-                    };
-                    ParsedSectionBiomes {
-                        palette: b.palette.clone(),
-                        data,
-                    }
-                }
-                None => ParsedSectionBiomes {
-                    palette: Vec::new(),
-                    data: vec![0; BIOMES_PER_SECTION],
-                },
-            };
-
-            sections[idx] = Some(ParsedSection {
-                y: sec.y,
-                palette,
-                block_states,
-                biomes,
-            });
-        }
-    }
-
-    let heightmaps = chunk.heightmaps.unwrap_or_default();
-
-    ParsedChunk {
-        coord,
-        status: Some(chunk.status),
-        sections,
-        heightmaps,
-    }
-}
-
 /// Parst rohe Chunk-NBT-Bytes (dekomprimiert) in ein `ParsedChunk`.
 /// Bei Parse-Fehlern wird geloggt und ein Luft-Chunk zurueckgegeben.
 pub fn parse_chunk_nbt(coord: ChunkCoord, nbt_bytes: &[u8]) -> Result<ParsedChunk> {
-    // Versuch 1: schnelles serde-Parsing mit fastnbt::from_bytes
-    match fastnbt::de::from_bytes::<NbtChunk>(nbt_bytes) {
-        Ok(chunk) => {
-            return Ok(build_parsed_chunk(coord, chunk));
-        }
-        Err(e) => {
-            warn!(
-                "fastnbt serde parse error for {:?}: {}, falling back to stream parser",
-                coord, e
-            );
-        }
-    }
-
-    // Versuch 2: Fallback auf stream::Parser
     let mut parser = stream::Parser::new(nbt_bytes);
 
     let mut status: Option<String> = None;
@@ -261,25 +97,27 @@ pub fn parse_chunk_nbt(coord: ChunkCoord, nbt_bytes: &[u8]) -> Result<ParsedChun
     let mut current_palette_entry_props: BTreeMap<String, String> = BTreeMap::new();
     let mut current_prop_key: Option<String> = None;
     let mut current_prop_value: Option<String> = None;
-    let mut current_long_array: Vec<u8> = Vec::new();
-    let mut current_int_array: Vec<u8> = Vec::new();
+    let mut current_long_array: Vec<i64> = Vec::new();
+    let mut current_int_array: Vec<i32> = Vec::new();
 
     let mut in_block_states = false;
     let mut in_biomes = false;
     let mut in_palette = false;
-    let mut in_palette_entry = false;
-    let mut in_properties = false;
-    let mut in_heightmap_value = false;
+    let mut in_heightmaps = false;
 
     while let Ok(val) = parser.next() {
         match val {
             Value::Compound(Some(name)) => {
                 depth += 1;
                 match name.as_str() {
+                    "Status" => {}
+                    "Heightmaps" => {
+                        in_heightmaps = true;
+                    }
                     "MOTION_BLOCKING" => {
-                        in_heightmap_value = true;
                         current_long_array.clear();
                     }
+                    "sections" => {}
                     "block_states" => {
                         in_block_states = true;
                         current_palette.clear();
@@ -292,36 +130,31 @@ pub fn parse_chunk_nbt(coord: ChunkCoord, nbt_bytes: &[u8]) -> Result<ParsedChun
                     "palette" => {
                         in_palette = true;
                     }
-                    "Properties" => {
-                        in_properties = true;
-                    }
+                    "Properties" => {}
                     _ => {}
                 }
             }
             Value::Compound(None) => {
                 depth += 1;
-                if in_sections_list && depth == sections_list_depth + 1 {
+                if in_sections_list && depth == 2 {
                     current_section_y = 0;
                     current_palette.clear();
                     current_long_array.clear();
                     current_int_array.clear();
                 } else if in_palette && depth == 4 {
-                    in_palette_entry = true;
                     current_palette_entry_name = None;
                     current_palette_entry_props = BTreeMap::new();
                 }
             }
             Value::CompoundEnd => {
                 depth -= 1;
-                if in_sections_list && depth == sections_list_depth {
+                if in_sections_list && depth == 1 {
                     let idx = (current_section_y as isize - SECTION_Y_MIN as isize) as usize;
                     if idx < SECTION_COUNT {
                         let block_states =
                             extract_block_states(&current_palette, &current_long_array);
-                        let section_biomes = extract_section_biomes(
-                            &current_palette,
-                            &current_int_array,
-                        );
+                        let section_biomes =
+                            extract_section_biomes(&current_palette, &current_int_array);
                         sections[idx] = Some(ParsedSection {
                             y: current_section_y,
                             palette: build_final_palette(&current_palette),
@@ -337,24 +170,18 @@ pub fn parse_chunk_nbt(coord: ChunkCoord, nbt_bytes: &[u8]) -> Result<ParsedChun
                     in_block_states = false;
                     in_biomes = false;
                     in_palette = false;
-                    in_palette_entry = false;
-                    in_properties = false;
-                    in_heightmap_value = false;
-                } else if in_heightmap_value && depth == 1 {
-                    in_heightmap_value = false;
-                    heightmaps_bytes = current_long_array.clone();
-                } else if in_palette_entry && depth == 3 {
+                    in_heightmaps = false;
+                } else if in_heightmaps && depth == 1 {
+                    in_heightmaps = false;
+                } else if depth == 3 {
                     if let Some(name) = current_palette_entry_name.take() {
                         current_palette.push((name, current_palette_entry_props.clone()));
                     }
-                    in_palette_entry = false;
-                } else if in_properties && depth == 3 {
-                    in_properties = false;
                 } else if in_block_states && depth == 2 {
                     in_block_states = false;
                 } else if in_biomes && depth == 2 {
                     in_biomes = false;
-                } else if in_palette && depth == 2 {
+                } else if in_palette && depth == 3 {
                     in_palette = false;
                 }
             }
@@ -363,12 +190,17 @@ pub fn parse_chunk_nbt(coord: ChunkCoord, nbt_bytes: &[u8]) -> Result<ParsedChun
                     current_section_y = v as i8;
                 }
             }
+            Value::Byte(Some(name), v) => {
+                if name == "Y" && in_sections_list && depth == 2 {
+                    current_section_y = v as i8;
+                }
+            }
             Value::String(Some(name), s) => {
                 if name == "Status" && depth == 1 {
                     status = Some(s);
-                } else if name == "Name" && in_palette_entry && depth == 4 {
+                } else if name == "Name" && depth == 4 {
                     current_palette_entry_name = Some(s);
-                } else if in_properties && depth == 5 {
+                } else if depth == 5 {
                     if current_prop_key.is_none() {
                         current_prop_key = Some(s);
                     } else if current_prop_value.is_none() {
@@ -385,12 +217,20 @@ pub fn parse_chunk_nbt(coord: ChunkCoord, nbt_bytes: &[u8]) -> Result<ParsedChun
             }
             Value::ByteArray(Some(name), bytes) => {
                 let bytes_u8: Vec<u8> = bytes.iter().map(|&b| b as u8).collect();
-                if in_heightmap_value && depth == 2 {
+                if in_heightmaps && depth == 2 && name == "MOTION_BLOCKING" {
                     heightmaps_bytes = bytes_u8;
-                } else if in_block_states && depth == 2 && name == "data" {
-                    current_long_array = bytes_u8;
-                } else if in_biomes && depth == 2 && name == "data" {
-                    current_int_array = bytes_u8;
+                }
+            }
+            Value::LongArray(Some(name), longs) => {
+                if in_heightmaps && depth == 2 && name == "MOTION_BLOCKING" {
+                    heightmaps_bytes = longs.iter().flat_map(|&v| v.to_be_bytes()).collect();
+                } else if in_block_states && depth == 3 && name == "data" {
+                    current_long_array = longs.clone();
+                }
+            }
+            Value::IntArray(Some(name), ints) => {
+                if in_biomes && depth == 3 && name == "data" {
+                    current_int_array = ints.clone();
                 }
             }
             Value::List(Some(name), _, _) => {
@@ -399,6 +239,11 @@ pub fn parse_chunk_nbt(coord: ChunkCoord, nbt_bytes: &[u8]) -> Result<ParsedChun
                     sections_list_depth = depth;
                 } else if name == "palette" && in_block_states && depth == 3 {
                     in_palette = true;
+                }
+            }
+            Value::ListEnd => {
+                if in_palette && depth == 3 {
+                    in_palette = false;
                 }
             }
             _ => {}
@@ -439,7 +284,7 @@ fn build_final_palette(
 
 fn extract_block_states(
     palette: &[(String, BTreeMap<String, String>)],
-    long_data: &[u8],
+    long_data: &[i64],
 ) -> Vec<u16> {
     let palette_len = palette.len();
     let bits = block_bits(palette_len);
@@ -449,37 +294,19 @@ fn extract_block_states(
         return buf;
     }
 
-    let longs: Vec<i64> = long_data
-        .chunks_exact(8)
-        .map(|chunk| {
-            let mut arr = [0u8; 8];
-            arr.copy_from_slice(chunk);
-            i64::from_be_bytes(arr)
-        })
-        .collect();
-
-    unpack_packed_bits(&longs, bits, &mut buf);
+    unpack_packed_bits(long_data, bits, &mut buf);
     buf
 }
 
 fn extract_section_biomes(
     palette: &[(String, BTreeMap<String, String>)],
-    int_data: &[u8],
+    int_data: &[i32],
 ) -> ParsedSectionBiomes {
     let biome_names: Vec<String> = palette.iter().map(|(n, _)| n.clone()).collect();
 
-    let ints: Vec<i32> = int_data
-        .chunks_exact(4)
-        .map(|chunk| {
-            let mut arr = [0u8; 4];
-            arr.copy_from_slice(chunk);
-            i32::from_be_bytes(arr)
-        })
-        .collect();
-
     ParsedSectionBiomes {
         palette: biome_names,
-        data: ints.iter().map(|&v| v as u32).collect(),
+        data: int_data.iter().map(|&v| v as u32).collect(),
     }
 }
 
@@ -562,9 +389,9 @@ mod tests {
         use crate::storage::StorageManager;
 
         let world_path = concat!(env!("CARGO_MANIFEST_DIR"), "/world");
-        let mut storage = StorageManager::new(world_path);
+        let storage = StorageManager::new(world_path);
 
-        // Chunk (1, -3) ist der Spawn-Chunk (Spawn bei x=16, z=-48 -> Chunk 1,-3)
+        // Chunk (1, -3) ist der Spawn-Chunk (Spawn bei x=16, z=-48)
         let parsed = {
             let mut s = storage;
             match s.load_chunk(ChunkCoord::new(1, -3)) {
@@ -607,8 +434,9 @@ mod tests {
             parsed.sections.iter().any(|s| s.is_some()),
             "mindestens eine Sektion muss vorhanden sein"
         );
-        // Hinweis: Nicht-Luft-Bloecke hängen vom Welt-Inhalt ab. In dieser Test-Welt
-        // kann der Spawn-Chunk zufällig leer sein; der Parser funktioniert dennoch korrekt.
-        let _ = non_air_blocks;
+        assert!(
+            non_air_blocks > 0,
+            "chunk muss Nicht-Luft-Bloecke enthalten"
+        );
     }
 }
