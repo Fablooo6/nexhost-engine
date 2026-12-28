@@ -50,6 +50,7 @@ struct ConnectionCtx {
     own_uuid: Option<Uuid>,
     own_username: Option<String>,
     own_entity_id: Option<i32>,
+    join_position_log_count: u32,
 }
 
 impl ConnectionCtx {
@@ -72,6 +73,7 @@ impl ConnectionCtx {
             own_uuid: None,
             own_username: None,
             own_entity_id: None,
+            join_position_log_count: 0,
         }
     }
 }
@@ -617,6 +619,20 @@ async fn handle_packet(
                     }
                 }
                 DecodedPacket::PlayerPosition(pos) => {
+                    // Bewegung ignorieren, bis der Client den Teleport mit der
+                    // passenden teleport_id bestätigt hat (sonst spawnnt er in
+                    // noch nicht geladenen Chunks und bleibt stecken).
+                    if ctx.pending_teleport_id.is_some() {
+                        return Ok(());
+                    }
+                    // Erste 10 Client-Positionen nach dem Join loggen.
+                    if ctx.join_position_log_count < 10 {
+                        ctx.join_position_log_count += 1;
+                        info!(
+                            "Client-Position nach Join #{}: x={:.1} y={:.1} z={:.1}",
+                            ctx.join_position_log_count, pos.x, pos.y, pos.z
+                        );
+                    }
                     let new_chunk = ChunkCoord::from_block_pos(pos.x.floor() as i32, pos.z.floor() as i32);
                     if ctx.current_chunk != Some(new_chunk) {
                         ctx.current_chunk = Some(new_chunk);
@@ -641,6 +657,19 @@ async fn handle_packet(
                     }
                 }
                 DecodedPacket::PlayerPositionAndRotation(pos) => {
+                    // Bewegung ignorieren, bis der Client den Teleport mit der
+                    // passenden teleport_id bestätigt hat.
+                    if ctx.pending_teleport_id.is_some() {
+                        return Ok(());
+                    }
+                    // Erste 10 Client-Positionen nach dem Join loggen.
+                    if ctx.join_position_log_count < 10 {
+                        ctx.join_position_log_count += 1;
+                        info!(
+                            "Client-Position nach Join #{}: x={:.1} y={:.1} z={:.1} yaw={:.1} pitch={:.1}",
+                            ctx.join_position_log_count, pos.x, pos.y, pos.z, pos.yaw, pos.pitch
+                        );
+                    }
                     let new_chunk = ChunkCoord::from_block_pos(pos.x.floor() as i32, pos.z.floor() as i32);
                     if ctx.current_chunk != Some(new_chunk) {
                         ctx.current_chunk = Some(new_chunk);
@@ -741,6 +770,14 @@ async fn send_initial_play_packets(
     send_payload(socket, ctx, SpawnPositionPacket::PACKET_ID, &spawn_payload).await?;
     info!("SpawnPosition sent successfully");
 
+    // Center-Chunk setzen und ALLE Chunks um den Spieler herum senden (vor dem
+    // Positionspaket, damit der Client nicht in nicht geladenem Boden spawnnt).
+    let chunk = ChunkCoord::from_block_pos(player_pos.x as i32, player_pos.z as i32);
+    ctx.current_chunk = Some(chunk);
+    send_chunks_around(socket, ctx, engine).await?;
+
+    // Erst DANACH das Positionspaket senden. Der Client teleportiert erst, wenn
+    // alle Chunks da sind, und bestätigt den Teleport mit TeleportConfirm.
     let teleport_id = 1;
     ctx.pending_teleport_id = Some(teleport_id);
     let mut position_payload = BytesMut::new();
@@ -760,25 +797,30 @@ async fn send_initial_play_packets(
         PlayerPositionAndLookPacket::PACKET_ID,
         &position_payload,
     )
-    .await?;
-
-    let chunk = ChunkCoord::from_block_pos(player_pos.x as i32, player_pos.z as i32);
-    ctx.current_chunk = Some(chunk);
-    send_chunks_around(socket, ctx, engine).await
+    .await
 }
 
 /// Berechnet die sichere Spawn-Position für eine übergebene Position.
-/// Liest die Chunk-Daten via StorageManager und nbt_chunk. Liegt an den Füßen
-/// oder am Kopf ein fester Block, wird nach oben gegangen, bis unter den Füßen
-/// ein fester Block und darüber zwei Luftblöcke frei sind.
+/// Lädt Center-Chunk und alle 8 Nachbarn, prüft die volle Spieler-Hitbox
+/// (x±0.3, z±0.3, Höhe 1.8) über Chunk-Grenzen hinweg.
 fn resolve_spawn_position(engine: &crate::EngineManager, pos: Position) -> Position {
     let center = ChunkCoord::from_block_pos(pos.x.floor() as i32, pos.z.floor() as i32);
-    let nbt = match engine.storage().load_chunk(center).ok().flatten() {
-        Some(nbt) => nbt,
-        None => return pos,
-    };
-    let safe_y = nbt_chunk::safe_spawn_y(
-        &nbt,
+
+    // Center-Chunk plus alle 8 Nachbarn laden für Hitbox-Prüfung über Chunk-Grenzen
+    let mut columns: Vec<(ChunkCoord, nbt_chunk::Column)> = Vec::new();
+    for dx in -1..=1 {
+        for dz in -1..=1 {
+            let coord = ChunkCoord::new(center.x + dx, center.z + dz);
+            if let Some(nbt) = engine.storage().load_chunk(coord).ok().flatten() {
+                if let Ok(column) = nbt_chunk::Column::from_nbt(&nbt) {
+                    columns.push((coord, column));
+                }
+            }
+        }
+    }
+
+    let safe_y = nbt_chunk::safe_spawn_y_multi(
+        &columns,
         pos.x.floor() as i32,
         pos.y.floor() as i32,
         pos.z.floor() as i32,

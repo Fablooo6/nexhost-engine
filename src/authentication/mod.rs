@@ -215,8 +215,17 @@ fn to_signed_hex(digest: &[u8]) -> String {
         digest.to_vec()
     };
 
-    let trimmed: Vec<u8> = magnitude.into_iter().skip_while(|&b| b == 0).collect();
-    let hex: String = trimmed.iter().map(|b| format!("{:02x}", b)).collect();
+    let trimmed: String = magnitude
+        .iter()
+        .map(|b| format!("{:02x}", b))
+        .collect::<String>()
+        .trim_start_matches('0')
+        .to_string();
+    let hex = if trimmed.is_empty() {
+        "0".to_string()
+    } else {
+        trimmed
+    };
     if negative {
         format!("-{}", hex)
     } else {
@@ -261,14 +270,19 @@ pub async fn fetch_mojang_profile(
     let response = client.get(&url).send().await
         .map_err(|e| EngineError::Internal(format!("session request failed: {}", e)))?;
 
-    if response.status().is_success() {
+    let status = response.status();
+    if status.is_success() {
         let profile: MojangProfile = response.json().await
             .map_err(|e| EngineError::Internal(format!("session response parse failed: {}", e)))?;
         Ok(profile)
     } else {
+        warn!(
+            "Mojang hasJoined fehlgeschlagen für {}: HTTP {} (204 = nicht bestaetigt)",
+            username, status
+        );
         Err(EngineError::Internal(format!(
             "session server returned {} for user {}",
-            response.status(), username
+            status, username
         )))
     }
 }
@@ -365,5 +379,34 @@ mod tests {
         // Leere server_id bleibt deterministisch und nicht-leer.
         let empty = compute_server_id_hash("", shared_secret, public_key);
         assert!(!empty.is_empty());
+    }
+
+    #[test]
+    fn test_to_signed_hex_strips_leading_zero_chars() {
+        // Java BigInteger.toString(16) entfernt fuehrende Nullen als ZEICHEN,
+        // nicht nur als ganze Null-Bytes. Ein fuehrendes 0x00-Byte gefolgt von
+        // 0x0A muss zu "a" plus die restlichen Stellen werden (nicht "0a").
+        let digest: [u8; 20] = [
+            0x00, 0x0A, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        ];
+        assert_eq!(
+            to_signed_hex(&digest),
+            "a000000000000000000000000000000000000"
+        );
+
+        // Mehrere fuehrende Null-Bytes werden alle als Zeichen entfernt.
+        let digest2: [u8; 20] = [
+            0x00, 0x00, 0x00, 0xFF, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        ];
+        assert_eq!(
+            to_signed_hex(&digest2),
+            "ff00000000000000000000000000000000"
+        );
+
+        // Wert 0 bleibt "0".
+        let zero: [u8; 20] = [0; 20];
+        assert_eq!(to_signed_hex(&zero), "0");
     }
 }

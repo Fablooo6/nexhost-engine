@@ -3,6 +3,7 @@
 
 use crate::biome_map::biome_id;
 use crate::block_state_map::block_state_id;
+use crate::chunk::ChunkCoord;
 use crate::error::{EngineError, Result};
 use crate::protocol::codec::write_varint;
 use bytes::{BufMut, BytesMut};
@@ -129,7 +130,7 @@ struct Section {
     biomes: Vec<u32>,
 }
 
-struct Column {
+pub struct Column {
     sections: Vec<Section>,
     sky: Vec<Option<Vec<u8>>>,
     block_light: Vec<Option<Vec<u8>>>,
@@ -166,7 +167,7 @@ impl Column {
         }
     }
 
-    fn from_nbt(nbt: &[u8]) -> Result<Self> {
+    pub fn from_nbt(nbt: &[u8]) -> Result<Self> {
         let chunk: NbtChunk = fastnbt::from_bytes(nbt)
             .map_err(|e| EngineError::Internal(format!("Chunk-NBT: {e}")))?;
         let mut column = Self::air();
@@ -315,37 +316,100 @@ pub fn is_air_block_state(id: u32) -> bool {
     id == 0 || Some(id) == *VOID_AIR || Some(id) == *CAVE_AIR
 }
 
-fn is_solid_at(column: &Column, x: i32, y: i32, z: i32) -> bool {
+fn is_solid_at_pos(columns: &[(ChunkCoord, Column)], x: i32, y: i32, z: i32) -> bool {
+    let coord = ChunkCoord::from_block_pos(x, z);
+    let Some(column) = columns.iter().find(|(c, _)| *c == coord).map(|(_, col)| col) else {
+        return false; // kein Chunk geladen = Luft
+    };
     let id = match column.block_state_id_at(x, y, z) {
         Some(id) => id,
-        None => return false, // außerhalb der Welt = Luft
+        None => return false,
     };
     !is_air_block_state(id)
 }
 
-/// Berechnet eine sichere Spawn-Y. Liegt an den Füßen (y) oder am Kopf (y+1)
-/// ein fester Block, wird so lange nach oben gegangen, bis unter den Füßen ein
-/// fester Block und darüber zwei Luftblöcke frei sind.
-pub fn safe_spawn_y(nbt: &[u8], x: i32, mut y: i32, z: i32) -> i32 {
+/// Prüft die volle Spieler-Hitbox (x±0.3, z±0.3, Höhe y..y+1.8) auf feste Blöcke.
+/// Gibt true zurück, wenn die Hitbox an dieser Position frei ist: unter jeder
+/// berührten Säule muss ein fester Block (Boden) liegen und alle Körper-Blöcke
+/// (y bis y+1) müssen Luft sein. Funktioniert über Chunk-Grenzen hinweg.
+pub fn is_spawn_safe(columns: &[(ChunkCoord, Column)], x: i32, y: i32, z: i32) -> bool {
+    // Alle Block-Säulen, die die Hitbox (x±0.3, z±0.3) berührt
+    let x_min = ((x as f64) - 0.3).floor() as i32;
+    let x_max = ((x as f64) + 0.3).floor() as i32;
+    let z_min = ((z as f64) - 0.3).floor() as i32;
+    let z_max = ((z as f64) + 0.3).floor() as i32;
+
+    for cx in x_min..=x_max {
+        for cz in z_min..=z_max {
+            // Block unter den Füßen muss fest sein (Boden unter jeder Säule)
+            if !is_solid_at_pos(columns, cx, y - 1, cz) {
+                return false;
+            }
+            // Körperbereich (y bis y+1) muss überall Luft sein
+            for dy in y..=y + 1 {
+                if is_solid_at_pos(columns, cx, dy, cz) {
+                    return false;
+                }
+            }
+        }
+    }
+    true
+}
+
+/// Berechnet eine sichere Spawn-Y unter Berücksichtigung der vollen
+/// Spieler-Hitbox (x±0.3, z±0.3, Höhe 1.8) über Chunk-Grenzen hinweg.
+/// `columns` enthält die geladenen Chunks (Center plus Nachbarn).
+/// Sucht nach oben (bei Blockade) und nach unten (bei fehlendem Boden).
+pub fn safe_spawn_y_multi(columns: &[(ChunkCoord, Column)], x: i32, mut y: i32, z: i32) -> i32 {
+    let x_min = ((x as f64) - 0.3).floor() as i32;
+    let x_max = ((x as f64) + 0.3).floor() as i32;
+    let z_min = ((z as f64) - 0.3).floor() as i32;
+    let z_max = ((z as f64) + 0.3).floor() as i32;
+
+    let mut iterations = 0;
+    loop {
+        iterations += 1;
+        if iterations > 2048 {
+            return y;
+        }
+
+        // Boden unter allen Säulen der Hitbox vorhanden?
+        let ground_below = (x_min..=x_max).all(|cx| {
+            (z_min..=z_max).all(|cz| is_solid_at_pos(columns, cx, y - 1, cz))
+        });
+        if !ground_below {
+            // Kein Boden unter den Füßen → nach unten suchen
+            y -= 1;
+            continue;
+        }
+
+        // Körperbereich (y bis y+1) überall Luft?
+        let body_free = (x_min..=x_max).all(|cx| {
+            (z_min..=z_max).all(|cz| {
+                (y..=y + 1).all(|dy| !is_solid_at_pos(columns, cx, dy, cz))
+            })
+        });
+        if body_free {
+            return y; // Sicher: Boden unter den Füßen, Körper frei
+        }
+
+        // Körper überlappt festen Block → nach oben
+        y += 1;
+    }
+}
+
+/// Berechnet eine sichere Spawn-Y für eine einzelne Column (alte Schnittstelle).
+/// Liegt an den Füßen (y) oder am Kopf (y+1) ein fester Block, wird nach oben
+/// gegangen, bis unter den Füßen ein fester Block und darüber zwei Luftblöcke
+/// frei sind.
+pub fn safe_spawn_y(nbt: &[u8], x: i32, y: i32, z: i32) -> i32 {
     let column = match Column::from_nbt(nbt) {
         Ok(c) => c,
         Err(_) => return y,
     };
-    let mut iterations = 0;
-    loop {
-        iterations += 1;
-        if iterations > 1024 {
-            return y;
-        }
-        if is_solid_at(&column, x, y, z) || is_solid_at(&column, x, y + 1, z) {
-            y += 1;
-            continue;
-        }
-        if is_solid_at(&column, x, y - 1, z) {
-            return y;
-        }
-        y -= 1;
-    }
+    let center = ChunkCoord::from_block_pos(x, z);
+    let columns = [(center, column)];
+    safe_spawn_y_multi(&columns, x, y, z)
 }
 
 #[cfg(test)]
