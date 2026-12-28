@@ -730,17 +730,11 @@ async fn send_chunks_around(
                 let coord = ChunkCoord::new(x, z);
 
                 // Chunk aus der Welt laden (nur Lesen).
-                let (parsed, use_flat_fallback) = {
+                let parsed = {
                     let mut storage = engine.storage();
                     match storage.load_chunk(coord) {
                         Ok(Some(nbt)) => match nbt_chunk::parse_chunk_nbt(coord, &nbt) {
-                            Ok(p) => {
-                                // Stream-Parser findet Sektionen derzeit nicht (post-order Event-Reihenfolge).
-                                // Wenn keine Sektionen erkannt wurden, ist der Chunk effektiv leer:
-                                // Verwende flachen Steinboden-Fallback, damit der Spawn nicht ins Leere fallt.
-                                let is_empty = p.sections.iter().all(|s| s.is_none());
-                                (p, is_empty)
-                            }
+                            Ok(p) => p,
                             Err(e) => {
                                 warn!(
                                     "Chunk NBT parse error for {:?} (path {}): {}",
@@ -748,7 +742,7 @@ async fn send_chunks_around(
                                     world_path.display(),
                                     e
                                 );
-                                (nbt_chunk::air_chunk(coord), true)
+                                nbt_chunk::air_chunk(coord)
                             }
                         },
                         Ok(None) => {
@@ -757,7 +751,7 @@ async fn send_chunks_around(
                                 coord,
                                 world_path.display()
                             );
-                            (nbt_chunk::air_chunk(coord), true)
+                            nbt_chunk::air_chunk(coord)
                         }
                         Err(e) => {
                             warn!(
@@ -766,83 +760,19 @@ async fn send_chunks_around(
                                 world_path.display(),
                                 e
                             );
-                            (nbt_chunk::air_chunk(coord), false)
+                            nbt_chunk::air_chunk(coord)
                         }
                     }
                 }; // Storage-Guard wird hier sofort wieder fallengelassen
 
                 let mut payload = BytesMut::new();
-                if use_flat_fallback {
-                    // Flacher Steinboden-Fallback fuer leeren Spawn-Chunk
-                    let flat = flat_steine_parsed_chunk(coord);
-                    MapChunkPacket::from_parsed_chunk(coord, &flat)
-                        .encode(&mut payload)?;
-                    send_payload(socket, ctx, MapChunkPacket::PACKET_ID, &payload).await?;
-                } else {
-                    MapChunkPacket::from_parsed_chunk(coord, &parsed).encode(&mut payload)?;
-                    send_payload(socket, ctx, MapChunkPacket::PACKET_ID, &payload).await?;
-                }
+                MapChunkPacket::from_parsed_chunk(coord, &parsed)
+                    .encode(&mut payload)?;
+                send_payload(socket, ctx, MapChunkPacket::PACKET_ID, &payload).await?;
             }
         }
     }
     Ok(())
-}
-
-/// Prueft ob ein geparster Chunk irgendwelche Nicht-Luft-Bloecke enthaelt.
-fn chunk_has_any_block(parsed: &crate::nbt_chunk::ParsedChunk) -> bool {
-    parsed.sections.iter().any(|sec| {
-        sec.as_ref()
-            .map(|s| s.block_states.iter().any(|&b| b != 0))
-            .unwrap_or(false)
-    })
-}
-
-/// Baut einen ParsedChunk mit flachem Steinboden (y=-4..3 Stein, y=4..19 Luft).
-/// Wird verwendet, wenn der Stream-Parser keine Sektionen finden konnte,
-/// damit der Spawn nicht ins Leere fllt.
-fn flat_steine_parsed_chunk(coord: ChunkCoord) -> crate::nbt_chunk::ParsedChunk {
-    use crate::nbt_chunk::{ParsedSection, ParsedSectionBiomes};
-    use std::collections::BTreeMap;
-
-    let mut sections: [Option<ParsedSection>; 24] = std::array::from_fn(|_| None);
-
-    let stone_id = 1u32;   // BLOCK_STONE
-    let air_id = 0u32;     // BLOCK_AIR
-
-    for section_y in 0..24 {
-        let stone = section_y < 8; // y = -4..3 => Stein, y = 4..19 => Luft
-        let state_id = if stone { stone_id } else { air_id };
-        let block_count: i16 = if stone { 4096 } else { 0 };
-
-        let palette = vec![(
-            if stone {
-                "minecraft:stone".to_string()
-            } else {
-                "minecraft:air".to_string()
-            },
-            BTreeMap::new(),
-            state_id,
-        )];
-
-        let block_states = vec![0u16; block_count as usize];
-
-        sections[section_y] = Some(ParsedSection {
-            y: section_y as i8 - 4, // Y -4 .. 19
-            palette,
-            block_states,
-            biomes: ParsedSectionBiomes {
-                palette: vec!["minecraft:plains".to_string()],
-                data: vec![39; 64], // minecraft:plains biome id
-            },
-        });
-    }
-
-    crate::nbt_chunk::ParsedChunk {
-        coord,
-        status: Some("minecraft:full".to_string()),
-        sections,
-        heightmaps: vec![0x0A, 0x00, 0x00, 0x00],
-    }
 }
 
 /// Sendet alle existierenden Spieler an den neuen Spieler (PlayerInfoUpdate + NamedEntitySpawn).
