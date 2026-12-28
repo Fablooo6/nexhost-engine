@@ -732,7 +732,9 @@ async fn handle_packet(
     Ok(())
 }
 
-/// Sendet die initialen Play-Pakete (JoinGame, SpawnPosition, PlayerPositionAndLook).
+/// Sendet die initialen Play-Pakete in der Reihenfolge:
+/// JoinGame -> PlayerInfoUpdate (selbst mit Skin) -> Center Chunk ->
+/// 3x3 Chunks -> Positionspaket -> SpawnPosition -> restliche Chunks (innen nach aussen).
 async fn send_initial_play_packets(
     socket: &mut tokio::net::TcpStream,
     ctx: &mut ConnectionCtx,
@@ -740,14 +742,19 @@ async fn send_initial_play_packets(
     spawn_pos: Position,
     player_pos: Position,
 ) -> Result<()> {
-    use crate::protocol::versions::v1_20_1::packets::{JoinGamePacket, SpawnPositionPacket, PlayerPositionAndLookPacket};
+    use crate::protocol::versions::v1_20_1::packets::{
+        JoinGamePacket, SpawnPositionPacket, PlayerPositionAndLookPacket,
+        PlayerInfoUpdatePacket, PlayerInfoEntry, GameProfile,
+    };
     use bytes::BytesMut;
 
     let player_entity_id = ctx.entity_id.unwrap_or(1);
     let max_players = engine.config().max_players;
     let view_distance = engine.config().view_distance;
+    let uuid = ctx.own_uuid.expect("own_uuid gesetzt nach Login");
+    let username = ctx.own_username.clone().unwrap_or_default();
 
-    // JoinGame senden (S→C, Play)
+    // 1. JoinGame
     let mut join_payload = BytesMut::new();
     let join = JoinGamePacket::new_overworld(player_entity_id, max_players, view_distance);
     join.encode(&mut join_payload)?;
@@ -755,29 +762,43 @@ async fn send_initial_play_packets(
     send_payload(socket, ctx, JoinGamePacket::PACKET_ID, &join_payload).await?;
     info!("JoinGame sent successfully");
 
-    // Spawn-Position kopieren (Guard sofort droppen)
-    info!("Spawn position: x={} y={} z={}", spawn_pos.x, spawn_pos.y, spawn_pos.z);
-
-    // SpawnPosition senden (S→C, Play)
-    let mut spawn_payload = BytesMut::new();
-    let spawn_pkt = SpawnPositionPacket {
-        x: spawn_pos.x as i32,
-        y: spawn_pos.y as i32,
-        z: spawn_pos.z as i32,
+    // 2. Player Info Update fuer mich selbst mit Skin-Properties
+    let properties = {
+        let pm = engine.player_manager();
+        pm.get_player(&uuid).map(|p| p.properties.clone()).unwrap_or_default()
     };
-    spawn_pkt.encode(&mut spawn_payload)?;
-    info!("Sending SpawnPosition packet ({} bytes)", spawn_payload.len());
-    send_payload(socket, ctx, SpawnPositionPacket::PACKET_ID, &spawn_payload).await?;
-    info!("SpawnPosition sent successfully");
+    let gamemode = {
+        let pm = engine.player_manager();
+        pm.get_player(&uuid).map(|p| p.gamemode as i32).unwrap_or(0)
+    };
+    let mut info_payload = BytesMut::new();
+    let info_packet = PlayerInfoUpdatePacket {
+        action: 0x09,
+        entries: vec![PlayerInfoEntry {
+            uuid,
+            profile: Some(GameProfile {
+                name: username.clone(),
+                properties,
+            }),
+            gamemode: Some(gamemode),
+            listed: Some(true),
+            latency: Some(0),
+            display_name: None,
+        }],
+    };
+    info_packet.encode(&mut info_payload)?;
+    send_payload(socket, ctx, PlayerInfoUpdatePacket::PACKET_ID, &info_payload).await?;
+    info!("Player Info Update fuer selbst gesendet");
 
-    // Center-Chunk setzen und ALLE Chunks um den Spieler herum senden (vor dem
-    // Positionspaket, damit der Client nicht in nicht geladenem Boden spawnnt).
-    let chunk = ChunkCoord::from_block_pos(player_pos.x as i32, player_pos.z as i32);
-    ctx.current_chunk = Some(chunk);
-    send_chunks_around(socket, ctx, engine).await?;
+    // 3. Center Chunk setzen
+    let center = ChunkCoord::from_block_pos(player_pos.x as i32, player_pos.z as i32);
+    ctx.current_chunk = Some(center);
+    send_center_chunk(socket, ctx).await?;
 
-    // Erst DANACH das Positionspaket senden. Der Client teleportiert erst, wenn
-    // alle Chunks da sind, und bestätigt den Teleport mit TeleportConfirm.
+    // 4. Nur die 3x3 Chunks um die Position senden
+    send_chunks_in_radius(socket, ctx, engine, center, 1).await?;
+
+    // 5. Positionspaket senden (Client bestaetigt mit TeleportConfirm)
     let teleport_id = 1;
     ctx.pending_teleport_id = Some(teleport_id);
     let mut position_payload = BytesMut::new();
@@ -797,7 +818,122 @@ async fn send_initial_play_packets(
         PlayerPositionAndLookPacket::PACKET_ID,
         &position_payload,
     )
-    .await
+    .await?;
+
+    // 6. SpawnPosition (schliesst in 1.20.1 den Ladebildschirm)
+    info!("Spawn position: x={} y={} z={}", spawn_pos.x, spawn_pos.y, spawn_pos.z);
+    let mut spawn_payload = BytesMut::new();
+    let spawn_pkt = SpawnPositionPacket {
+        x: spawn_pos.x as i32,
+        y: spawn_pos.y as i32,
+        z: spawn_pos.z as i32,
+    };
+    spawn_pkt.encode(&mut spawn_payload)?;
+    info!("Sending SpawnPosition packet ({} bytes)", spawn_payload.len());
+    send_payload(socket, ctx, SpawnPositionPacket::PACKET_ID, &spawn_payload).await?;
+    info!("SpawnPosition sent successfully");
+
+    // 7. Alle uebrigen Chunks im View Distance, innen nach aussen
+    send_remaining_chunks(socket, ctx, engine).await?;
+
+    Ok(())
+}
+
+/// Sendet das Center Chunk Paket (0x4E).
+async fn send_center_chunk(
+    socket: &mut tokio::net::TcpStream,
+    ctx: &mut ConnectionCtx,
+) -> Result<()> {
+    let Some(center) = ctx.current_chunk else {
+        return Ok(());
+    };
+    let mut payload = BytesMut::new();
+    codec::write_varint(&mut payload, center.x);
+    codec::write_varint(&mut payload, center.z);
+    send_payload(socket, ctx, 0x4E, &payload).await?;
+    Ok(())
+}
+
+/// Sendet Map-Chunks im Radius um den Center-Chunk und markiert sie als gesendet.
+async fn send_chunks_in_radius(
+    socket: &mut tokio::net::TcpStream,
+    ctx: &mut ConnectionCtx,
+    engine: &crate::EngineManager,
+    center: ChunkCoord,
+    radius: i32,
+) -> Result<()> {
+    let has_world = engine.storage().world_path().join("region").is_dir();
+    for dx in -radius..=radius {
+        for dz in -radius..=radius {
+            let (x, z) = (center.x + dx, center.z + dz);
+            if ctx.sent_chunks.insert((x, z)) {
+                send_map_chunk(socket, ctx, engine, x, z, has_world).await?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Sendet alle restlichen Chunks im View Distance, innen nach aussen,
+/// und markiert sie als gesendet.
+async fn send_remaining_chunks(
+    socket: &mut tokio::net::TcpStream,
+    ctx: &mut ConnectionCtx,
+    engine: &crate::EngineManager,
+) -> Result<()> {
+    let Some(center) = ctx.current_chunk else {
+        return Ok(());
+    };
+    let vd = engine.config().view_distance;
+    let has_world = engine.storage().world_path().join("region").is_dir();
+
+    // Alle noch nicht gesendeten Chunks sammeln und nach Entfernung sortieren (innen nach aussen)
+    let mut to_send: Vec<(i32, i32, i32)> = Vec::new();
+    for x in center.x - vd..=center.x + vd {
+        for z in center.z - vd..=center.z + vd {
+            if !ctx.sent_chunks.contains(&(x, z)) {
+                let dist = (x - center.x).abs().max((z - center.z).abs());
+                to_send.push((x, z, dist));
+            }
+        }
+    }
+    to_send.sort_by_key(|&(_, _, dist)| dist);
+
+    for (x, z, _) in to_send {
+        if ctx.sent_chunks.insert((x, z)) {
+            send_map_chunk(socket, ctx, engine, x, z, has_world).await?;
+        }
+    }
+    Ok(())
+}
+
+/// Laedt und sendet einen einzelnen Map-Chunk.
+async fn send_map_chunk(
+    socket: &mut tokio::net::TcpStream,
+    ctx: &mut ConnectionCtx,
+    engine: &crate::EngineManager,
+    x: i32,
+    z: i32,
+    has_world: bool,
+) -> Result<()> {
+    // Der Storage-Guard endet vor dem naechsten await
+    let loaded = engine.storage().load_chunk(ChunkCoord::new(x, z));
+    let data = match loaded {
+        Ok(Some(nbt)) => nbt_chunk::encode_world_chunk(x, z, &nbt).unwrap_or_else(|e| {
+            warn!("Chunk {},{} nicht lesbar: {}", x, z, e);
+            nbt_chunk::encode_air_chunk(x, z)
+        }),
+        Ok(None) if has_world => nbt_chunk::encode_air_chunk(x, z),
+        Ok(None) => nbt_chunk::encode_flat_chunk(x, z),
+        Err(e) => {
+            warn!("Chunk {},{} Lesefehler: {}", x, z, e);
+            nbt_chunk::encode_air_chunk(x, z)
+        }
+    };
+    let mut payload = BytesMut::new();
+    MapChunkPacket { data }.encode(&mut payload)?;
+    send_payload(socket, ctx, MapChunkPacket::PACKET_ID, &payload).await?;
+    Ok(())
 }
 
 /// Berechnet die sichere Spawn-Position für eine übergebene Position.
@@ -861,24 +997,7 @@ async fn send_chunks_around(
     for x in center.x - vd..=center.x + vd {
         for z in center.z - vd..=center.z + vd {
             if ctx.sent_chunks.insert((x, z)) {
-                // Der Storage-Guard endet vor dem naechsten await
-                let loaded = engine.storage().load_chunk(ChunkCoord::new(x, z));
-                let data = match loaded {
-                    Ok(Some(nbt)) => nbt_chunk::encode_world_chunk(x, z, &nbt).unwrap_or_else(|e| {
-                        warn!("Chunk {},{} nicht lesbar: {}", x, z, e);
-                        nbt_chunk::encode_air_chunk(x, z)
-                    }),
-                    Ok(None) if has_world => nbt_chunk::encode_air_chunk(x, z),
-                    Ok(None) => nbt_chunk::encode_flat_chunk(x, z),
-                    Err(e) => {
-                        warn!("Chunk {},{} Lesefehler: {}", x, z, e);
-                        nbt_chunk::encode_air_chunk(x, z)
-                    }
-                };
-
-                let mut payload = BytesMut::new();
-                MapChunkPacket { data }.encode(&mut payload)?;
-                send_payload(socket, ctx, MapChunkPacket::PACKET_ID, &payload).await?;
+                send_map_chunk(socket, ctx, engine, x, z, has_world).await?;
             }
         }
     }
@@ -886,6 +1005,8 @@ async fn send_chunks_around(
 }
 
 /// Sendet alle existierenden Spieler an den neuen Spieler (PlayerInfoUpdate + NamedEntitySpawn).
+/// Der eigene Spieler wird uebersprungen, da sein PlayerInfoUpdate bereits in den
+/// initialen Paketen gesendet wurde (kein doppelter Eintrag).
 async fn send_existing_players(
     socket: &mut tokio::net::TcpStream,
     ctx: &mut ConnectionCtx,
@@ -897,6 +1018,12 @@ async fn send_existing_players(
     };
 
     for player in players {
+        // Eigener Spieler ueberspringen: PlayerInfoUpdate wurde bereits in den
+        // initialen Paketen gesendet (kein doppelter Eintrag).
+        if Some(player.uuid) == ctx.own_uuid {
+            continue;
+        }
+
         // PlayerInfoUpdate: add_player (action = 0x01)
         let mut info_payload = BytesMut::new();
         let info_packet = PlayerInfoUpdatePacket {
@@ -915,11 +1042,6 @@ async fn send_existing_players(
         };
         info_packet.encode(&mut info_payload)?;
         send_payload(socket, ctx, PlayerInfoUpdatePacket::PACKET_ID, &info_payload).await?;
-
-        // Sich selbst nur in die Tab-Liste eintragen, nicht als Entity spawnen
-        if Some(player.uuid) == ctx.own_uuid {
-            continue;
-        }
 
         // NamedEntitySpawn
         let mut spawn_payload = BytesMut::new();

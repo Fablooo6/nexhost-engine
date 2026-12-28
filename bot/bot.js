@@ -17,6 +17,8 @@ let spawnX = 0.5;
 let spawnY = 64;
 let spawnZ = 0.5;
 let chunkDataMap = new Map(); // key: "x,z" -> Buffer
+let packetOrder = []; // { name, mapChunkCountAtTime }
+let mapChunkCount = 0;
 
 client.on('connect', () => {
   console.log('Connected to server');
@@ -37,6 +39,15 @@ client.on('position', (p) => {
   spawnX = p.x;
   spawnY = p.y;
   spawnZ = p.z;
+
+  // Paket-Reihenfolge bis zum Positionspaket ausgeben
+  console.log('\n=== Paket-Reihenfolge bis zum Positionspaket ===');
+  packetOrder.forEach((entry, i) => {
+    const mc = entry.name === 'map_chunk' ? ` (map_chunk #${entry.mapChunkCount + 1})` : '';
+    console.log(`  ${i + 1}. ${entry.name}${mc}`);
+  });
+  console.log(`Map-Chunks gesamt: ${mapChunkCount}`);
+  console.log('=============================================\n');
 
   // Pruefen ob unter dem Spawn ein Block ist (aus den empfangenen Chunk-Daten)
   const cx = Math.floor(spawnX / 16);
@@ -115,18 +126,26 @@ client.on('kick_disconnect', (packet) => {
 
 // Handle incoming packets for debugging
 client.on('packet', (data, meta) => {
-const interesting = ['player_info', 'named_entity_spawn', 'entity_teleport',
-  'entity_head_rotation', 'entity_destroy', 'player_remove', 'entity_metadata',
-  'join_game', 'login', 'disconnect', 'kick_disconnect', 'animation', 'entity_metadata',
-  'map_chunk', 'spawn_position', 'player_position_and_look'];
+  if (meta.name) {
+    packetOrder.push({ name: meta.name, mapChunkCount });
+    if (meta.name === 'map_chunk') {
+      mapChunkCount++;
+    }
+  }
+  const interesting = ['player_info', 'named_entity_spawn', 'entity_teleport',
+    'entity_head_rotation', 'entity_destroy', 'player_remove', 'entity_metadata',
+    'join_game', 'login', 'disconnect', 'kick_disconnect', 'animation', 'entity_metadata',
+    'map_chunk', 'spawn_position', 'player_position_and_look'];
   if (interesting.includes(meta.name)) {
-    console.log(`Received ${meta.name}:`, JSON.stringify(data, null, 2));
-    // Chunk-Daten fuer Block-Pruefung sammeln
-    if (meta.name === 'map_chunk' && data.chunkData && data.chunkData.data) {
-      const key = `${data.x},${data.z}`;
-      const buf = Buffer.from(data.chunkData.data);
-      chunkDataMap.set(key, buf);
-      console.log(`  -> Chunk-Daten gespeichert fuer ${key} (${buf.length} Bytes)`);
+    if (meta.name === 'map_chunk') {
+      console.log(`Received map_chunk x=${data.x} z=${data.z} (${mapChunkCount}. chunk)`);
+      if (data.chunkData && data.chunkData.data) {
+        const key = `${data.x},${data.z}`;
+        const buf = Buffer.from(data.chunkData.data);
+        chunkDataMap.set(key, buf);
+      }
+    } else {
+      console.log(`Received ${meta.name}`);
     }
   } else if (meta.name) {
     console.warn(`Parser: unbekanntes Paket ${meta.name}`);
