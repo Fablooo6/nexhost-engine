@@ -1417,30 +1417,32 @@ async fn handle_player_event(
                         &changed_here,
                     );
 
-                    // Masken und Arrays für Update Light Paket bauen
+                    // Masken und Arrays für Update Light Paket bauen.
+                    // Sky über der höchsten gespeicherten Section = 15 (volles Array),
+                    // gleiche Regel wie beim Chunk-Paket.
+                    let above = sky.iter().rposition(Option::is_some).map_or(0, |i| i + 1);
+                    for light in sky.iter_mut().skip(above) {
+                        *light = Some(vec![0xFF; 2048]);
+                    }
+
                     let mut sky_mask: u64 = 0;
                     let mut block_mask: u64 = 0;
-                    let mut empty_sky_mask: u64 = 0;
-                    let mut empty_block_mask: u64 = 0;
                     let mut sky_arrays: Vec<Vec<u8>> = Vec::new();
                     let mut block_arrays: Vec<Vec<u8>> = Vec::new();
 
+                    // Nur Sections mit tatsächlichen Daten in die Maske.
+                    // None (unbekannte/nie geladene Sections) in gar keine Maske,
+                    // sonst würde der Client sie als schwarz rendern.
                     for (i, s) in sky.iter().enumerate() {
-                        match s {
-                            Some(data) => {
-                                sky_mask |= 1u64 << i;
-                                sky_arrays.push(data.clone());
-                            }
-                            None => empty_sky_mask |= 1u64 << i,
+                        if let Some(data) = s {
+                            sky_mask |= 1u64 << i;
+                            sky_arrays.push(data.clone());
                         }
                     }
                     for (i, b) in block_light.iter().enumerate() {
-                        match b {
-                            Some(data) => {
-                                block_mask |= 1u64 << i;
-                                block_arrays.push(data.clone());
-                            }
-                            None => empty_block_mask |= 1u64 << i,
+                        if let Some(data) = b {
+                            block_mask |= 1u64 << i;
+                            block_arrays.push(data.clone());
                         }
                     }
 
@@ -1458,8 +1460,8 @@ async fn handle_player_event(
                         chunk_z: coord.z,
                         sky_light_mask: longs_from_mask(sky_mask),
                         block_light_mask: longs_from_mask(block_mask),
-                        empty_sky_light_mask: longs_from_mask(empty_sky_mask),
-                        empty_block_light_mask: longs_from_mask(empty_block_mask),
+                        empty_sky_light_mask: Vec::new(),
+                        empty_block_light_mask: Vec::new(),
                         sky_light_arrays: sky_arrays,
                         block_light_arrays: block_arrays,
                     }

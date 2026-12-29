@@ -337,7 +337,7 @@ client.on('packet', (data, meta) => {
   const interesting = ['player_info', 'named_entity_spawn', 'entity_teleport',
     'entity_head_rotation', 'entity_destroy', 'player_remove', 'entity_metadata',
     'join_game', 'login', 'disconnect', 'kick_disconnect', 'animation', 'entity_metadata',
-    'map_chunk', 'spawn_position', 'player_position_and_look'];
+    'map_chunk', 'spawn_position', 'player_position_and_look', 'update_light'];
   if (interesting.includes(meta.name)) {
     if (meta.name === 'map_chunk') {
       console.log(`Received map_chunk x=${data.x} z=${data.z} (${mapChunkCount}. chunk)`);
@@ -346,6 +346,8 @@ client.on('packet', (data, meta) => {
         const buf = Buffer.from(data.chunkData.data);
         chunkDataMap.set(key, buf);
       }
+    } else if (meta.name === 'update_light') {
+      console.log(`Received update_light chunkX=${data.chunkX} chunkZ=${data.chunkZ} skyMask=${data.skyLightMask?.length} blockMask=${data.blockLightMask?.length} skyArrays=${data.skyLightArrays?.length} blockArrays=${data.blockLightArrays?.length}`);
     } else {
       console.log(`Received ${meta.name}`);
     }

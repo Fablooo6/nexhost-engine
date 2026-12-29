@@ -850,8 +850,8 @@ impl UpdateLightPacket {
     }
 
     pub fn encode(&self, buf: &mut BytesMut) -> Result<()> {
-        buf.put_i32(self.chunk_x);
-        buf.put_i32(self.chunk_z);
+        crate::protocol::codec::write_varint(buf, self.chunk_x);
+        crate::protocol::codec::write_varint(buf, self.chunk_z);
         Self::write_mask(buf, &self.sky_light_mask)?;
         Self::write_mask(buf, &self.block_light_mask)?;
         Self::write_mask(buf, &self.empty_sky_light_mask)?;
@@ -862,8 +862,8 @@ impl UpdateLightPacket {
     }
 
     pub fn decode(data: &mut BytesMut) -> Result<Self> {
-        let chunk_x = data.get_i32();
-        let chunk_z = data.get_i32();
+        let chunk_x = crate::protocol::codec::read_varint(data)?;
+        let chunk_z = crate::protocol::codec::read_varint(data)?;
         let sky_count = crate::protocol::codec::read_varint(data)? as usize;
         let mut sky_light_mask = Vec::with_capacity(sky_count);
         for _ in 0..sky_count {
