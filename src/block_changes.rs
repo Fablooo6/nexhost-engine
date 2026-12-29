@@ -31,16 +31,21 @@ impl BlockChangeStore {
         self.changes.get(&pos).copied()
     }
 
-    /// Wendet alle Änderungen an, die in den Chunk (chunk_x, chunk_z) fallen,
-    /// auf die übergebene Column an.
-    pub fn apply_to_column(&self, column: &mut Column, chunk_x: i32, chunk_z: i32) {
-        for ((x, y, z), state_id) in &self.changes {
-            let coord = ChunkCoord::from_block_pos(*x, *z);
-            if coord.x == chunk_x && coord.z == chunk_z {
-                column.apply_block_change(*x, *y, *z, *state_id);
-            }
+/// Wendet alle Änderungen an, die in den Chunk (chunk_x, chunk_z) fallen,
+/// auf die übergebene Column an.
+pub fn apply_to_column(&self, column: &mut Column, chunk_x: i32, chunk_z: i32) {
+    for ((x, y, z), state_id) in &self.changes {
+        let coord = ChunkCoord::from_block_pos(*x, *z);
+        if coord.x == chunk_x && coord.z == chunk_z {
+            column.apply_block_change(*x, *y, *z, *state_id);
         }
     }
+}
+
+/// Gibt alle geänderten Positionen zurück.
+pub fn changed_positions(&self) -> Vec<BlockPos> {
+    self.changes.keys().copied().collect()
+}
 }
 
 /// Packt Block-Koordinaten in das Minecraft-Format (x: 26 Bit, z: 26 Bit, y: 12 Bit).

@@ -814,6 +814,105 @@ impl WorldEventPacket {
     }
 }
 
+/// Update Light packet (0x27, S→C, Play).
+/// Aktualisiert SkyLight- und BlockLight-Arrays eines Chunks.
+#[derive(Debug, Clone)]
+pub struct UpdateLightPacket {
+    pub chunk_x: i32,
+    pub chunk_z: i32,
+    pub sky_light_mask: Vec<i64>,
+    pub block_light_mask: Vec<i64>,
+    pub empty_sky_light_mask: Vec<i64>,
+    pub empty_block_light_mask: Vec<i64>,
+    pub sky_light_arrays: Vec<Vec<u8>>,
+    pub block_light_arrays: Vec<Vec<u8>>,
+}
+
+impl UpdateLightPacket {
+    pub const PACKET_ID: i32 = 0x27;
+    pub const STATE: ConnectionState = ConnectionState::Play;
+
+    fn write_mask(buf: &mut BytesMut, mask: &[i64]) -> Result<()> {
+        crate::protocol::codec::write_varint(buf, mask.len() as i32);
+        for &l in mask {
+            buf.put_i64(l);
+        }
+        Ok(())
+    }
+
+    fn write_light_arrays(buf: &mut BytesMut, arrays: &[Vec<u8>]) -> Result<()> {
+        crate::protocol::codec::write_varint(buf, arrays.len() as i32);
+        for arr in arrays {
+            crate::protocol::codec::write_varint(buf, arr.len() as i32);
+            buf.extend_from_slice(arr);
+        }
+        Ok(())
+    }
+
+    pub fn encode(&self, buf: &mut BytesMut) -> Result<()> {
+        buf.put_i32(self.chunk_x);
+        buf.put_i32(self.chunk_z);
+        Self::write_mask(buf, &self.sky_light_mask)?;
+        Self::write_mask(buf, &self.block_light_mask)?;
+        Self::write_mask(buf, &self.empty_sky_light_mask)?;
+        Self::write_mask(buf, &self.empty_block_light_mask)?;
+        Self::write_light_arrays(buf, &self.sky_light_arrays)?;
+        Self::write_light_arrays(buf, &self.block_light_arrays)?;
+        Ok(())
+    }
+
+    pub fn decode(data: &mut BytesMut) -> Result<Self> {
+        let chunk_x = data.get_i32();
+        let chunk_z = data.get_i32();
+        let sky_count = crate::protocol::codec::read_varint(data)? as usize;
+        let mut sky_light_mask = Vec::with_capacity(sky_count);
+        for _ in 0..sky_count {
+            sky_light_mask.push(data.get_i64());
+        }
+        let block_count = crate::protocol::codec::read_varint(data)? as usize;
+        let mut block_light_mask = Vec::with_capacity(block_count);
+        for _ in 0..block_count {
+            block_light_mask.push(data.get_i64());
+        }
+        let empty_sky_count = crate::protocol::codec::read_varint(data)? as usize;
+        let mut empty_sky_light_mask = Vec::with_capacity(empty_sky_count);
+        for _ in 0..empty_sky_count {
+            empty_sky_light_mask.push(data.get_i64());
+        }
+        let empty_block_count = crate::protocol::codec::read_varint(data)? as usize;
+        let mut empty_block_light_mask = Vec::with_capacity(empty_block_count);
+        for _ in 0..empty_block_count {
+            empty_block_light_mask.push(data.get_i64());
+        }
+        let sky_arr_count = crate::protocol::codec::read_varint(data)? as usize;
+        let mut sky_light_arrays = Vec::with_capacity(sky_arr_count);
+        for _ in 0..sky_arr_count {
+            let len = crate::protocol::codec::read_varint(data)? as usize;
+            let mut arr = vec![0u8; len];
+            data.copy_to_slice(&mut arr);
+            sky_light_arrays.push(arr);
+        }
+        let block_arr_count = crate::protocol::codec::read_varint(data)? as usize;
+        let mut block_light_arrays = Vec::with_capacity(block_arr_count);
+        for _ in 0..block_arr_count {
+            let len = crate::protocol::codec::read_varint(data)? as usize;
+            let mut arr = vec![0u8; len];
+            data.copy_to_slice(&mut arr);
+            block_light_arrays.push(arr);
+        }
+        Ok(Self {
+            chunk_x,
+            chunk_z,
+            sky_light_mask,
+            block_light_mask,
+            empty_sky_light_mask,
+            empty_block_light_mask,
+            sky_light_arrays,
+            block_light_arrays,
+        })
+    }
+}
+
 /// Player Position And Look packet (0x3E, S→C, Play).
 /// Teleportiert den Client zu einer Position (z. B. Spawn).
 /// Feld-Reihenfolge laut wiki.vg für Protocol 763 (1.20.1):
@@ -1472,6 +1571,7 @@ pub enum DecodedPacket {
     AcknowledgeBlockChange(AcknowledgeBlockChangePacket),
     Abilities(AbilitiesPacket),
     WorldEvent(WorldEventPacket),
+    UpdateLight(UpdateLightPacket),
     PlayerPositionAndLook(PlayerPositionAndLookPacket),
     SystemChat(SystemChatPacket),
     PlayerInfoUpdate(PlayerInfoUpdatePacket),
@@ -1522,6 +1622,7 @@ impl DecodedPacket {
             DecodedPacket::AcknowledgeBlockChange(_) => AcknowledgeBlockChangePacket::PACKET_ID,
             DecodedPacket::Abilities(_) => AbilitiesPacket::PACKET_ID,
             DecodedPacket::WorldEvent(_) => WorldEventPacket::PACKET_ID,
+            DecodedPacket::UpdateLight(_) => UpdateLightPacket::PACKET_ID,
             DecodedPacket::PlayerPositionAndLook(_) => PlayerPositionAndLookPacket::PACKET_ID,
             DecodedPacket::SystemChat(_) => SystemChatPacket::PACKET_ID,
             DecodedPacket::PlayerInfoUpdate(_) => PlayerInfoUpdatePacket::PACKET_ID,

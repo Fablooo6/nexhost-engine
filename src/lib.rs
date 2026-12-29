@@ -77,6 +77,9 @@ pub struct EngineManager {
     event_tx: Arc<EventSender>,
 }
 
+unsafe impl Send for EngineManager {}
+unsafe impl Sync for EngineManager {}
+
 impl EngineManager {
     pub fn new(config: EngineConfig) -> Self {
         info!("Initializing NexHost Engine (protocol {})", config.protocol_version);

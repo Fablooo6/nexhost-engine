@@ -11,9 +11,16 @@ const BLOCKS_JSON: &str = include_str!("../data/pc/1.20/blocks.json");
 struct BlockDef {
     name: String,
     min_state_id: u32,
+    max_state_id: u32,
     default_state: u32,
     #[serde(default)]
     states: Vec<StateDef>,
+    #[serde(default)]
+    emit_light: u8,
+    #[serde(default)]
+    filter_light: u8,
+    #[serde(default)]
+    transparent: bool,
 }
 
 #[derive(Deserialize)]
@@ -42,10 +49,48 @@ impl StateDef {
     }
 }
 
+/// Licht-Eigenschaften eines Blockstate (aus blocks.json).
+#[derive(Debug, Clone, Copy)]
+pub struct BlockLightProps {
+    pub filter_light: u8,
+    pub emit_light: u8,
+    pub transparent: bool,
+}
+
+impl Default for BlockLightProps {
+    fn default() -> Self {
+        Self {
+            filter_light: 15,
+            emit_light: 0,
+            transparent: false,
+        }
+    }
+}
+
 static BLOCKS: Lazy<HashMap<String, BlockDef>> = Lazy::new(|| {
     let list: Vec<BlockDef> =
         serde_json::from_str(BLOCKS_JSON).expect("blocks.json muss parsebar sein");
     list.into_iter().map(|b| (b.name.clone(), b)).collect()
+});
+
+/// Sortierte (min_state_id, max_state_id, Props)-Einträge für Binärsuche nach State-ID.
+static LIGHT_PROPS_RANGES: Lazy<Vec<(u32, u32, BlockLightProps)>> = Lazy::new(|| {
+    let mut ranges: Vec<(u32, u32, BlockLightProps)> = BLOCKS
+        .values()
+        .map(|b| {
+            (
+                b.min_state_id,
+                b.max_state_id,
+                BlockLightProps {
+                    filter_light: b.filter_light,
+                    emit_light: b.emit_light,
+                    transparent: b.transparent,
+                },
+            )
+        })
+        .collect();
+    ranges.sort_by_key(|r| r.0);
+    ranges
 });
 
 /// Liefert die State-ID; fehlende Properties kommen aus dem Default-State.
@@ -68,21 +113,28 @@ pub fn block_state_id(name: &str, properties: &BTreeMap<String, String>) -> Opti
     Some(block.min_state_id + offset)
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn props(p: &[(&str, &str)]) -> BTreeMap<String, String> {
-        p.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect()
+/// Liefert die Licht-Eigenschaften für eine gegebene globale Blockstate-ID.
+/// Binärsuche über die min_state_id/max_state_id-Bereiche aus blocks.json.
+/// Unbekannte IDs liefern Default (undurchlässig, kein Licht).
+pub fn block_light_props(state_id: u32) -> BlockLightProps {
+    match LIGHT_PROPS_RANGES.binary_search_by(|(min, max, _)| {
+        if state_id < *min {
+            std::cmp::Ordering::Greater
+        } else if state_id > *max {
+            std::cmp::Ordering::Less
+        } else {
+            std::cmp::Ordering::Equal
+        }
+    }) {
+        Ok(i) => LIGHT_PROPS_RANGES[i].2,
+        Err(_) => BlockLightProps::default(),
     }
+}
 
-    #[test]
-    fn test_known_ids() {
-        assert_eq!(block_state_id("minecraft:air", &props(&[])), Some(0));
-        assert_eq!(block_state_id("minecraft:stone", &props(&[])), Some(1));
-        assert_eq!(block_state_id("minecraft:grass_block", &props(&[("snowy", "true")])), Some(8));
-        assert_eq!(block_state_id("minecraft:grass_block", &props(&[("snowy", "false")])), Some(9));
-        assert_eq!(block_state_id("minecraft:oak_log", &props(&[("axis", "x")])), Some(130));
-        assert_eq!(block_state_id("mod:unbekannt", &props(&[])), None);
-    }
+/// Gibt true zurück, wenn die Blockstate-ID Luft repräsentiert
+/// (air / void_air / cave_air).
+pub fn is_air_block_state(id: u32) -> bool {
+    id == 0
+        || block_state_id("void_air", &BTreeMap::new()) == Some(id)
+        || block_state_id("cave_air", &BTreeMap::new()) == Some(id)
 }

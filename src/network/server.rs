@@ -16,10 +16,10 @@ use crate::protocol::versions::v1_20_1::packets::{
     AcknowledgeBlockChangePacket, AbilitiesPacket, AnimationPacket, BlockUpdatePacket,
     DecodedPacket, DisconnectPacket, EncryptionRequestPacket, EntityDestroyPacket,
     EntityHeadRotationPacket, EntityTeleportPacket, EntityMetadataEntry, EntityMetadataValue,
-    GameProfile, HandshakePacket, LoginSuccessPacket, MapChunkPacket,
-    NamedEntitySpawnPacket, PlayerInfoEntry, PlayerInfoRemovePacket,
+    GameProfile, HandshakePacket, JoinGamePacket, LoginSuccessPacket, MapChunkPacket,
+    NamedEntitySpawnPacket, PlayerActionPacket, PlayerInfoEntry, PlayerInfoRemovePacket,
     PlayerInfoUpdatePacket, Property, SetEntityMetadataPacket, SystemChatPacket,
-    WorldEventPacket,
+    UpdateLightPacket, WorldEventPacket,
 };
 use crate::EngineManager;
 use bytes::{Buf, BytesMut};
@@ -55,6 +55,7 @@ struct ConnectionCtx {
     own_username: Option<String>,
     own_entity_id: Option<i32>,
     join_position_log_count: u32,
+    engine: Option<std::sync::Arc<crate::EngineManager>>,
 }
 
 impl ConnectionCtx {
@@ -78,6 +79,7 @@ impl ConnectionCtx {
             own_username: None,
             own_entity_id: None,
             join_position_log_count: 0,
+            engine: None,
         }
     }
 }
@@ -131,6 +133,7 @@ async fn handle_connection(
     let mut read_buf = BytesMut::with_capacity(4096);
     let mut pending = BytesMut::new();
     let mut ctx = ConnectionCtx::new();
+    ctx.engine = Some(engine.clone());
 
     let mut keep_alive = tokio::time::interval(std::time::Duration::from_secs(10));
     let mut keep_alive_id: i64 = 0;
@@ -1189,19 +1192,20 @@ async fn handle_player_event(
     ctx: &mut ConnectionCtx,
     event: PlayerEvent,
 ) -> Result<()> {
+    let engine = ctx.engine.as_ref().expect("engine muss gesetzt sein").clone();
+
     // Ignore events for self (außer Chat: der Absender soll seine eigene Nachricht lesen)
     if let Some(own_uuid) = ctx.own_uuid {
         match &event {
             PlayerEvent::Join { uuid, .. } | PlayerEvent::Move { uuid, .. } | PlayerEvent::Leave { uuid, .. }
             | PlayerEvent::SwingArm { uuid, .. } | PlayerEvent::EntityAction { uuid, .. } => {
-            if *uuid == own_uuid {
-                return Ok(());
+                if *uuid == own_uuid {
+                    return Ok(());
+                }
             }
+            _ => {}
         }
-        PlayerEvent::Chat { .. } | PlayerEvent::BlockBroken { .. } => {}
     }
-    }
-
     match event {
         PlayerEvent::Join { uuid, username, entity_id, position, .. } => {
             // PlayerInfoUpdate: add_player
@@ -1335,6 +1339,133 @@ async fn handle_player_event(
                     }
                     .encode(&mut we_payload)?;
                     send_payload(socket, ctx, WorldEventPacket::PACKET_ID, &we_payload).await?;
+                }
+            }
+
+            // Licht neu berechnen und Update Light (0x27) an alle Spieler senden.
+            // Alle Mutex-Guards werden vor dem ersten .await Punkt wieder fallengelassen.
+            let (x, y, z) = position;
+            let chunk_coord = ChunkCoord::from_block_pos(x, z);
+
+            // Geänderte Positionen für diesen Chunk sammeln (Guard scoped)
+            let changed_in_chunk: Vec<(i32, i32, i32)> = {
+                let store = engine.block_changes();
+                store
+                    .changed_positions()
+                    .into_iter()
+                    .filter(|(cx, _, cz)| {
+                        let c = ChunkCoord::from_block_pos(*cx, *cz);
+                        c == chunk_coord
+                    })
+                    .collect()
+            };
+
+            if !changed_in_chunk.is_empty() {
+                // Betroffene Chunks laden (3x3 um den geänderten Block)
+                let mut columns: Vec<(ChunkCoord, nbt_chunk::Column)> = Vec::new();
+                {
+                    let store = engine.block_changes();
+                    for dx in -1..=1 {
+                        for dz in -1..=1 {
+                            let coord =
+                                ChunkCoord::new(chunk_coord.x + dx, chunk_coord.z + dz);
+                            if let Some(nbt) =
+                                engine.storage().load_chunk(coord).ok().flatten()
+                            {
+                                if let Ok(mut column) =
+                                    nbt_chunk::Column::from_nbt(&nbt)
+                                {
+                                    store.apply_to_column(&mut column, coord.x, coord.z);
+                                    columns.push((coord, column));
+                                }
+                            }
+                        }
+                    }
+                } // store Guard endet hier
+
+                // Block-State-Reader über alle geladenen Chunks
+                let get_block_state = |x: i32, y: i32, z: i32| -> u32 {
+                    let coord = ChunkCoord::from_block_pos(x, z);
+                    columns
+                        .iter()
+                        .find(|(c, _)| *c == coord)
+                        .and_then(|(_, col)| col.block_state_id_at(x, y, z))
+                        .unwrap_or(0)
+                };
+
+                // Für jeden betroffenen Chunk: Licht neu berechnen und Update Light senden
+                for (coord, column) in &columns {
+                    let changed_here: Vec<(i32, i32, i32)> = changed_in_chunk
+                        .iter()
+                        .filter(|(cx, _, cz)| {
+                            let c = ChunkCoord::from_block_pos(*cx, *cz);
+                            c == *coord
+                        })
+                        .copied()
+                        .collect();
+
+                    if changed_here.is_empty() {
+                        continue;
+                    }
+
+                    let mut sky = column.sky.clone();
+                    let mut block_light = column.block_light.clone();
+                    nbt_chunk::recalc_light_impl(
+                        &get_block_state,
+                        &mut sky,
+                        &mut block_light,
+                        &changed_here,
+                    );
+
+                    // Masken und Arrays für Update Light Paket bauen
+                    let mut sky_mask: u64 = 0;
+                    let mut block_mask: u64 = 0;
+                    let mut empty_sky_mask: u64 = 0;
+                    let mut empty_block_mask: u64 = 0;
+                    let mut sky_arrays: Vec<Vec<u8>> = Vec::new();
+                    let mut block_arrays: Vec<Vec<u8>> = Vec::new();
+
+                    for (i, s) in sky.iter().enumerate() {
+                        match s {
+                            Some(data) => {
+                                sky_mask |= 1u64 << i;
+                                sky_arrays.push(data.clone());
+                            }
+                            None => empty_sky_mask |= 1u64 << i,
+                        }
+                    }
+                    for (i, b) in block_light.iter().enumerate() {
+                        match b {
+                            Some(data) => {
+                                block_mask |= 1u64 << i;
+                                block_arrays.push(data.clone());
+                            }
+                            None => empty_block_mask |= 1u64 << i,
+                        }
+                    }
+
+                    let longs_from_mask = |m: u64| -> Vec<i64> {
+                        if m == 0 {
+                            Vec::new()
+                        } else {
+                            vec![m as i64]
+                        }
+                    };
+
+                    let mut ul_payload = BytesMut::new();
+                    UpdateLightPacket {
+                        chunk_x: coord.x,
+                        chunk_z: coord.z,
+                        sky_light_mask: longs_from_mask(sky_mask),
+                        block_light_mask: longs_from_mask(block_mask),
+                        empty_sky_light_mask: longs_from_mask(empty_sky_mask),
+                        empty_block_light_mask: longs_from_mask(empty_block_mask),
+                        sky_light_arrays: sky_arrays,
+                        block_light_arrays: block_arrays,
+                    }
+                    .encode(&mut ul_payload)?;
+                    send_payload(socket, ctx, UpdateLightPacket::PACKET_ID, &ul_payload)
+                        .await?;
                 }
             }
         }
