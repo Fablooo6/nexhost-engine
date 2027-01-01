@@ -45,9 +45,10 @@ fn set_light_nibble(data: &mut [u8], index: usize, value: u8) {
 fn light_array_for(
     light: &mut [Option<Vec<u8>>],
     section_light_index: usize,
+    fill_value: u8,
 ) -> &mut Vec<u8> {
     if light[section_light_index].is_none() {
-        light[section_light_index] = Some(vec![0; LIGHT_ARRAY_SIZE]);
+        light[section_light_index] = Some(vec![fill_value; LIGHT_ARRAY_SIZE]);
     }
     light[section_light_index].as_mut().unwrap()
 }
@@ -64,10 +65,10 @@ pub fn recalc_light_impl(
     fn sky_light_at(sky: &[Option<Vec<u8>>], x: i32, y: i32, z: i32) -> u8 {
         let section_y = y.div_euclid(16);
         let section_index = section_y - i32::from(MIN_SECTION);
-        let Ok(section_index) = usize::try_from(section_index) else { return 0 };
+        let Ok(section_index) = usize::try_from(section_index) else { return 15 };
         let light_index = section_index + 1;
         if light_index >= sky.len() {
-            return 0;
+            return 15;
         }
         let Some(data) = &sky[light_index] else { return 0 };
         let local_y = y.rem_euclid(16) as usize;
@@ -101,7 +102,7 @@ pub fn recalc_light_impl(
         if light_index >= sky.len() {
             return;
         }
-        let data = light_array_for(sky, light_index);
+        let data = light_array_for(sky, light_index, 15);
         let local_y = y.rem_euclid(16) as usize;
         let lx = x.rem_euclid(16) as usize;
         let lz = z.rem_euclid(16) as usize;
@@ -123,7 +124,7 @@ pub fn recalc_light_impl(
         if light_index >= block_light.len() {
             return;
         }
-        let data = light_array_for(block_light, light_index);
+        let data = light_array_for(block_light, light_index, 0);
         let local_y = y.rem_euclid(16) as usize;
         let lx = x.rem_euclid(16) as usize;
         let lz = z.rem_euclid(16) as usize;
@@ -131,117 +132,95 @@ pub fn recalc_light_impl(
         set_light_nibble(data, idx, value);
     }
 
-    let mut affected_sections: std::collections::HashSet<usize> =
-        std::collections::HashSet::new();
-    for &(x, y, z) in changed {
-        let section_y = y.div_euclid(16);
-        let section_index = section_y - i32::from(MIN_SECTION);
-        if let Ok(i) = usize::try_from(section_index) {
-            if i < LIGHT_COUNT {
-                affected_sections.insert(i + 1);
+    const NEIGHBORS: [(i32, i32, i32); 6] = [
+        (1, 0, 0),
+        (-1, 0, 0),
+        (0, 1, 0),
+        (0, -1, 0),
+        (0, 0, 1),
+        (0, 0, -1),
+    ];
+
+    // === SkyLight BFS ===
+    let mut sky_queue: std::collections::VecDeque<(i32, i32, i32, u8)> =
+        std::collections::VecDeque::new();
+
+    // Startwerte: 6 Nachbarn jedes geänderten Blocks mit ihrem aktuellen Licht
+    for &(cx, cy, cz) in changed {
+        for (dx, dy, dz) in NEIGHBORS {
+            let nx = cx + dx;
+            let ny = cy + dy;
+            let nz = cz + dz;
+            let cur = sky_light_at(sky, nx, ny, nz);
+            if cur > 0 {
+                sky_queue.push_back((nx, ny, nz, cur));
             }
         }
     }
 
-    for &section_light_index in &affected_sections {
-        let mut queue: std::collections::VecDeque<(i32, i32, i32, u8, u8)> =
-            std::collections::VecDeque::new();
+    while let Some((x, y, z, sky_val)) = sky_queue.pop_front() {
+        for (dx, dy, dz) in NEIGHBORS {
+            let nx = x + dx;
+            let ny = y + dy;
+            let nz = z + dz;
 
-        for &(cx, cy, cz) in changed {
-            let c_section_y = cy.div_euclid(16);
-            let c_section_index = c_section_y - i32::from(MIN_SECTION);
-            if let Ok(ci) = usize::try_from(c_section_index) {
-                if ci + 1 != section_light_index {
-                    continue;
-                }
-                let above_sky = if cy < 255 {
-                    sky_light_at(sky, cx, cy + 1, cz)
-                } else {
-                    15
-                };
-                let id = get_block_state(cx, cy, cz);
-                let props = block_light_props(id);
-                let new_sky = if props.transparent && above_sky == 15 {
-                    15
-                } else {
-                    0
-                };
-                let new_block = props.emit_light;
-                let old_sky = sky_light_at(sky, cx, cy, cz);
-                let old_block = block_light_at(block_light, cx, cy, cz);
-                let sky_changed = new_sky != old_sky;
-                let block_changed = new_block != old_block;
-                if sky_changed || block_changed {
-                    set_sky_light_at(sky, cx, cy, cz, new_sky);
-                    set_block_light_at(block_light, cx, cy, cz, new_block);
-                }
-                queue.push_back((cx, cy, cz, new_sky, new_block));
-                // Nachbarn mit bestehendem Licht als zusätzliche Startpunkte
-                for (dx, dy, dz) in [
-                    (1, 0, 0), (-1, 0, 0),
-                    (0, 1, 0), (0, -1, 0),
-                    (0, 0, 1), (0, 0, -1),
-                ] {
-                    let nx = cx + dx;
-                    let ny = cy + dy;
-                    let nz = cz + dz;
-                    let nsky = sky_light_at(sky, nx, ny, nz);
-                    let nblock = block_light_at(block_light, nx, ny, nz);
-                    if nsky > 0 || nblock > 0 {
-                        queue.push_back((nx, ny, nz, nsky, nblock));
-                    }
-                }
+            let nid = get_block_state(nx, ny, nz);
+            let nprops = block_light_props(nid);
+            if !nprops.transparent {
+                continue;
+            }
+
+            let mut new_sky = sky_val.saturating_sub(1);
+            // Ausnahme: Sky 15 nach UNTEN durch Luft bleibt 15
+            if dy == -1 && sky_val == 15 {
+                new_sky = 15;
+            }
+            new_sky = new_sky.min(15);
+
+            let old_sky = sky_light_at(sky, nx, ny, nz);
+            if new_sky > old_sky {
+                set_sky_light_at(sky, nx, ny, nz, new_sky);
+                sky_queue.push_back((nx, ny, nz, new_sky));
             }
         }
+    }
 
-        while let Some((x, y, z, sky_val, block_val)) = queue.pop_front() {
-            for (dx, dy, dz) in [
-                (1, 0, 0),
-                (-1, 0, 0),
-                (0, 1, 0),
-                (0, -1, 0),
-                (0, 0, 1),
-                (0, 0, -1),
-            ] {
-                let nx = x + dx;
-                let ny = y + dy;
-                let nz = z + dz;
+    // === BlockLight BFS ===
+    let mut block_queue: std::collections::VecDeque<(i32, i32, i32, u8)> =
+        std::collections::VecDeque::new();
 
-                    let nid = get_block_state(nx, ny, nz);
-                let nprops = block_light_props(nid);
+    for &(cx, cy, cz) in changed {
+        for (dx, dy, dz) in NEIGHBORS {
+            let nx = cx + dx;
+            let ny = cy + dy;
+            let nz = cz + dz;
+            let cur = block_light_at(block_light, nx, ny, nz);
+            if cur > 0 {
+                block_queue.push_back((nx, ny, nz, cur));
+            }
+        }
+    }
 
-                let mut new_sky = 0u8;
-                if nprops.transparent {
-                    let from_current = sky_val.saturating_sub(1);
-                    let from_above = if dy == -1
-                        && sky_light_at(sky, nx, ny + 1, nz) == 15
-                    {
-                        15
-                    } else {
-                        0
-                    };
-                    new_sky = from_current.max(from_above).min(15);
-                }
+    while let Some((x, y, z, block_val)) = block_queue.pop_front() {
+        for (dx, dy, dz) in NEIGHBORS {
+            let nx = x + dx;
+            let ny = y + dy;
+            let nz = z + dz;
 
-                let mut new_block = 0u8;
-                if nprops.transparent {
-                    let from_current = block_val.saturating_sub(1);
-                    let attenuation = if nprops.filter_light > 0 { 2 } else { 1 };
-                    new_block = from_current
-                        .saturating_sub(attenuation)
-                        .max(nprops.emit_light);
-                } else {
-                    new_block = nprops.emit_light;
-                }
+            let nid = get_block_state(nx, ny, nz);
+            let nprops = block_light_props(nid);
+            if !nprops.transparent {
+                continue;
+            }
 
-                let old_sky = sky_light_at(sky, nx, ny, nz);
-                let old_block = block_light_at(block_light, nx, ny, nz);
+            let attenuation = if nprops.filter_light > 0 { 2 } else { 1 };
+            let mut new_block = block_val.saturating_sub(attenuation);
+            new_block = new_block.max(nprops.emit_light);
 
-                if new_sky > old_sky || new_block > old_block {
-                    set_sky_light_at(sky, nx, ny, nz, new_sky);
-                    set_block_light_at(block_light, nx, ny, nz, new_block);
-                    queue.push_back((nx, ny, nz, new_sky, new_block));
-                }
+            let old_block = block_light_at(block_light, nx, ny, nz);
+            if new_block > old_block {
+                set_block_light_at(block_light, nx, ny, nz, new_block);
+                block_queue.push_back((nx, ny, nz, new_block));
             }
         }
     }
@@ -464,15 +443,8 @@ impl Column {
 
     fn encode(mut self, x: i32, z: i32, changes: &BlockChangeStore) -> Vec<u8> {
         changes.apply_to_column(&mut self, x, z);
-        // Licht für geänderte Blöcke in diesem Chunk neu berechnen (BFS)
-        let changed: Vec<(i32, i32, i32)> = changes
-            .changed_positions()
-            .into_iter()
-            .filter(|(cx, _, cz)| {
-                let coord = ChunkCoord::from_block_pos(*cx, *cz);
-                coord.x == x && coord.z == z
-            })
-            .collect();
+        // Licht für alle geänderten Blöcke neu berechnen (BFS, ein Durchlauf)
+        let changed: Vec<(i32, i32, i32)> = changes.changed_positions();
         if !changed.is_empty() {
             self.recalc_light(&changed);
         }
